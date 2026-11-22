@@ -85,6 +85,7 @@ pub enum 後端種類 {
     Ollama,
     LMStudio,
     DeepSeek,
+    Coarena,
 }
 
 impl 後端種類 {
@@ -94,12 +95,13 @@ impl 後端種類 {
             "ollama" | "ol"|"羊駝" => Some(Self::Ollama),
             "lmstudio" | "lm-studio" | "lms" | "lm" => Some(Self::LMStudio),
             "deepseek" | "ds" | "深度求索"|"深度探索" => Some(Self::DeepSeek),
+            "coarena" | "co" | "競技場" => Some(Self::Coarena),
             _ => None,
         }
     }
 
     pub fn 選單() -> &'static str {
-        "openrouter | ollama | lmstudio | deepseek"
+        "openrouter | ollama | lmstudio | deepseek | coarena"
     }
 }
 
@@ -677,61 +679,56 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 ///   ollama.com 的 web_search / web_fetch（需 ollama.api_key）
 /// - DeepSeek：服務端工具，宣告 type 即可，搜尋與拼接由雲端完成
 /// - 其他：僅 run_code
+/// 工具清單 = 兩條路並存：
+///   1. 模型自主：run_code 的 JSON 內同時寫入「搜尋」與「執行」兩種用法，
+///      由模型依問題自己判斷要填哪組參數（所有後端都有）。
+///   2. 後端專屬：DeepSeek 另有服務端工具（deepseek_web_search / deepseek_read_url），
+///      由雲端自行搜尋並拼接；OpenAI 相容後端不特別加。
 pub fn 建立工具清單(種類: 後端種類) -> Vec<Value> {
-    let 執行程式 = json!({
+    let 多用工具 = json!({
         "type": "function",
         "function": {
             "name": "run_code",
-            "description": "在隔離的 Podman 沙箱中執行程式碼。支援 python 與 rust 兩種語言。",
+            "description": "統一工具，由你依問題自行判斷要用哪種用法：(1) 問題涉及近期事件、即時資訊、新聞或你不確定的事實 → 設 動作=搜尋 並填 query，系統會上網搜尋帶回結果；(2) 需要運算、驗證或產生檔案 → 設 動作=執行 並填 語言 與 代碼，會在隔離的 Podman 沙箱中執行。",
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "動作": {
+                        "type": "string",
+                        "enum": ["搜尋", "執行"],
+                        "description": "搜尋=上網找最新資料；執行=跑程式碼"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "搜尋關鍵字（動作=搜尋 時必填）"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "搜尋結果筆數，1～10，預設 5"
+                    },
                     "語言": {
                         "type": "string",
                         "enum": ["python", "rust"],
-                        "description": "欲執行之程式語言"
+                        "description": "程式語言（動作=執行 時必填）"
                     },
                     "代碼": {
                         "type": "string",
-                        "description": "完整之程式碼字串"
+                        "description": "完整程式碼字串（動作=執行 時必填）"
                     }
                 },
-                "required": ["語言", "代碼"]
+                "required": ["動作"]
             }
         }
     });
 
     match 種類 {
-        後端種類::Ollama => vec![
-            執行程式,
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "web_search",
-                    "description": "搜尋網路取得最新資訊。當問題涉及近期事件、即時資訊或你不確定的事實時使用。",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "搜尋關鍵字"
-                            },
-                            "max_results": {
-                                "type": "integer",
-                                "description": "回傳筆數（建議 3～5）"
-                            }
-                        },
-                        "required": ["query"]
-                    }
-                }
-            }),
-        ],
+        // DeepSeek 的服務端搜索由雲端完成，與模型自主工具並存
         後端種類::DeepSeek => vec![
-            執行程式,
+            多用工具,
             json!({"type": "deepseek_web_search"}),
             json!({"type": "deepseek_read_url"}),
         ],
-        _ => vec![執行程式],
+        _ => vec![多用工具],
     }
 }
 
@@ -789,6 +786,51 @@ impl 後端適配器 for DeepSeek {
             );
         }
         Ok(serde_json::to_vec(&請求體)?)
+    }
+}
+
+pub struct Coarena {
+    端點: String,
+    模型: String,
+    金鑰: String,
+    工具: 工具設定,
+}
+
+impl 後端適配器 for Coarena {
+    fn 種類(&self) -> 後端種類 { 後端種類::Coarena }
+    fn 名稱(&self) -> &'static str {
+        "Coarena"
+    }
+    fn 格式(&self) -> &'static str {
+        "OpenAI 相容 · 每日免費額度"
+    }
+    fn 端點(&self) -> &str {
+        &self.端點
+    }
+    fn 模型(&self) -> &str {
+        &self.模型
+    }
+    fn 改模型(&mut self, 模型: String) {
+        self.模型 = 模型;
+        self.工具.探測結果 = None;
+    }
+    fn 標頭(&self) -> 結局<Vec<(&'static str, String)>> {
+        if self.金鑰.trim().is_empty() {
+            return Err("Coarena 尚未設定 API key（config.json 的 coarena.api_key 或 COARENA_API_KEY）".into());
+        }
+        Ok(vec![
+            ("Content-Type", "application/json".to_string()),
+            ("Authorization", format!("Bearer {}", self.金鑰)),
+        ])
+    }
+    fn 工具設定(&self) -> &工具設定 {
+        &self.工具
+    }
+    fn 工具設定可變(&mut self) -> &mut 工具設定 {
+        &mut self.工具
+    }
+    fn 能力探測(&self) -> Option<(String, Value)> {
+        None
     }
 }
 
@@ -878,6 +920,20 @@ pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>>
                 工具: 工具設定::新建(讀取策略("deepseek", "DEEPSEEK_TOOLS"), true),
             }))
         }
+        後端種類::Coarena => {
+            let 基底 = 修剪尾斜線(&設定值(
+                "coarena",
+                "base_url",
+                "COARENA_BASE_URL",
+                "https://coarena.ai/v1",
+            ));
+            Ok(Box::new(Coarena {
+                端點: format!("{}/chat/completions", 基底),
+                模型: 設定值("coarena", "model", "COARENA_MODEL", "gpt-6-2-astra"),
+                金鑰: 設定值("coarena", "api_key", "COARENA_API_KEY", ""),
+                工具: 工具設定::新建(讀取策略("coarena", "COARENA_TOOLS"), true),
+            }))
+        }
     }
 }
 
@@ -943,7 +999,7 @@ pub async fn 寄柬(
         .parse()
         .unwrap_or(300);
 
-    // 工具開關在傳輸層統一守門，即使呼叫端傳了 tools，off/auto(false) 也不會送出去
+    // 工具開關在傳輸層統一守門：即使呼叫端傳了 tools，off/auto(false) 也不會送出去
     let 體 = 適配器.編碼請求(請求)?;
     let 體 = if 適配器.送出工具() {
         體
@@ -1178,21 +1234,29 @@ mod 測試 {
     }
 
     #[test]
-    fn 四種後端端點與工具清單() {
+    fn 五種後端端點與工具清單() {
         assert_eq!(後端種類::解析("deepseek"), Some(後端種類::DeepSeek));
         assert_eq!(後端種類::解析("ds"), Some(後端種類::DeepSeek));
+        assert_eq!(後端種類::解析("coarena"), Some(後端種類::Coarena));
         assert!(後端種類::選單().contains("deepseek"));
 
-        // Ollama 有自建 web_search
-        let ollama工具 = 建立工具清單(後端種類::Ollama);
-        assert!(ollama工具.iter().any(|t| t["function"]["name"] == "web_search"));
-        // DeepSeek 是服務端工具（type 不可逆 function）
+        // 所有後端的 run_code 都在同一個 JSON 內寫入搜尋與執行兩種參數
+        for 種類 in [後端種類::OpenRouter, 後端種類::Ollama, 後端種類::LMStudio, 後端種類::DeepSeek, 後端種類::Coarena] {
+            let 工具 = 建立工具清單(種類);
+            let 主工具 = &工具[0];
+            assert_eq!(主工具["function"]["name"], "run_code");
+            let 參數 = &主工具["function"]["parameters"]["properties"];
+            assert!(參數.get("動作").is_some());
+            assert!(參數.get("query").is_some());
+            assert!(參數.get("代碼").is_some());
+        }
+        // DeepSeek 另有服務端工具並存
         let ds工具 = 建立工具清單(後端種類::DeepSeek);
+        assert_eq!(ds工具.len(), 3);
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_web_search"));
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_read_url"));
-        // 其他後端只有 run_code
-        let or工具 = 建立工具清單(後端種類::OpenRouter);
-        assert_eq!(or工具.len(), 1);
+        // 其他後端只有萬用工具
+        assert_eq!(建立工具清單(後端種類::OpenRouter).len(), 1);
     }
 
     #[test]
