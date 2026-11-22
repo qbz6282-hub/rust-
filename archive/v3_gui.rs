@@ -69,8 +69,7 @@ fn 工具名稱(策略: 工具策略) -> &'static str {
     }
 }
 
-/// 工具宣告集中由 apdater 提供，依後端種類給不同工具：
-/// Ollama 有自建 web_search，DeepSeek 有服務端 deepseek_web_search。
+/// 工具清单：萬用工具（模型自主搜尋／執行）+ 後端專屬服務工具
 fn 建立利器(種類: 後端種類) -> Vec<Value> {
     apdater::建立工具清單(種類)
 }
@@ -171,7 +170,6 @@ async fn 處理指令(
             推送(回報送, ctx, 回報::勞形(true));
             上下文.push(Message::起會("user", 文字));
 
-            // 每次對話都依「目前的」後端種類產生工具清單，切換後端後會自動更新
             let 利器 = 建立利器(適配器.種類());
 
             for 第幾步 in 0..=最大工具步數 {
@@ -226,19 +224,19 @@ async fn 處理指令(
                             ctx,
                             回報::一行(format!("[工具] {}", 工具.function.name)),
                         );
-                        // 依工具名稱分派：run_code → 沙箱；web_search → Ollama 雲端搜索
-                        let 執行結果 = match 工具.function.name.as_str() {
-                            "web_search" => {
-                                let 參數: Value = serde_json::from_str(&工具.function.arguments)
-                                    .unwrap_or(json!({}));
-                                let 查詢 = 參數["query"].as_str().unwrap_or("");
-                                let 筆數 = 參數["max_results"].as_u64().unwrap_or(5) as u32;
-                                match apdater::執行網頁搜索(用戶, 查詢, 筆數).await {
-                                    Ok(文) => format!("搜索結果：\n{}", 文),
-                                    Err(e) => format!("[搜索失敗] {}", e),
-                                }
+                        // 單一工具：由模型填的「動作」參數決定要走搜索還是沙箱
+                        let 參數: Value = serde_json::from_str(&工具.function.arguments)
+                            .unwrap_or(json!({}));
+                        let 動作 = 參數["動作"].as_str().unwrap_or("執行");
+                        let 執行結果 = if 動作 == "搜尋" {
+                            let 查詢 = 參數["query"].as_str().unwrap_or("");
+                            let 筆數 = 參數["max_results"].as_u64().unwrap_or(5) as u32;
+                            match apdater::執行網頁搜索(用戶, 查詢, 筆數).await {
+                                Ok(文) => format!("搜索結果：\n{}", 文),
+                                Err(e) => format!("[搜索失敗] {}", e),
                             }
-                            _ => run_code(&工具.function, 證據路徑).await,
+                        } else {
+                            run_code(&工具.function, 證據路徑).await
                         };
                         推送(
                             回報送,
@@ -457,6 +455,7 @@ impl eframe::App for GuiApp {
                         後端種類::LMStudio => "lmstudio",
                         後端種類::OpenRouter => "openrouter",
                         後端種類::DeepSeek => "deepseek",
+                        後端種類::Coarena => "coarena",
                     })
                     .width(110.0)
                     .show_ui(ui, |ui| {
@@ -464,6 +463,7 @@ impl eframe::App for GuiApp {
                         ui.selectable_value(&mut self.選定後端, 後端種類::LMStudio, "lmstudio");
                         ui.selectable_value(&mut self.選定後端, 後端種類::OpenRouter, "openrouter");
                         ui.selectable_value(&mut self.選定後端, 後端種類::DeepSeek, "deepseek");
+                        ui.selectable_value(&mut self.選定後端, 後端種類::Coarena, "coarena");
                     });
                 if self.選定後端 != 原本 && !self.忙碌 {
                     let _ = self.指令送.send(指令::切換後端(self.選定後端));
