@@ -231,8 +231,7 @@ async fn 命令列模式() -> 結局<()> {
         上下文.push(Message::起會("user", 提示詞.to_string()));
 
         // Agent 內部迴圈
-        loop {
-            // 每次對話依目前後端種類產生工具清單（切換後端後自動更新）
+
             let 利器 = apdater::建立工具清單(適配器.種類());
             // 模型識別字由適配器決定；tools 一律先給，是否真的送出由傳輸層依工具策略把關
             const 最大工具步數: usize = 5;
@@ -264,26 +263,25 @@ async fn 命令列模式() -> 結局<()> {
                         };
                         let 模型訊息 = 首選.訊息;
                         let 允許工具 = 適配器.送出工具();
-
-                        // 3. 移除原本會導致 Panic 的 `.unwrap()` 判斷，直接進入安全的 if let Some
+                        
                         if let Some(工具集) = 模型訊息.tool_calls.as_ref().filter(|組| 允許工具 && !組.is_empty()) {
                             上下文.push(模型訊息.clone().轉為永久所有權());
 
                             for 工具 in 工具集 {
                                 println!("[系統] {} 請求執行工具: {}", 適配器.名稱(), 工具.function.name);
-                                // 依工具名稱分派：run_code → 沙箱；web_search → Ollama 雲端搜索
-                                let 執行結果 = match 工具.function.name.as_str() {
-                                    "web_search" => {
-                                        let 參數: Value = serde_json::from_str(&工具.function.arguments)
-                                            .unwrap_or(json!({}));
-                                        let 查詢 = 參數["query"].as_str().unwrap_or("");
-                                        let 筆數 = 參數["max_results"].as_u64().unwrap_or(5) as u32;
-                                        match apdater::執行網頁搜索(&用戶, 查詢, 筆數).await {
-                                            Ok(文) => format!("搜索結果：\n{}", 文),
-                                            Err(e) => format!("[搜索失敗] {}", e),
-                                        }
+                                // 單一工具：由模型填的「動作」參數決定要走搜索還是沙箱
+                                let 參數: Value = serde_json::from_str(&工具.function.arguments)
+                                    .unwrap_or(json!({}));
+                                let 動作 = 參數["動作"].as_str().unwrap_or("執行");
+                                let 執行結果 = if 動作 == "搜尋" {
+                                    let 查詢 = 參數["query"].as_str().unwrap_or("");
+                                    let 筆數 = 參數["max_results"].as_u64().unwrap_or(5) as u32;
+                                    match apdater::執行網頁搜索(&用戶, 查詢, 筆數).await {
+                                        Ok(文) => format!("搜索結果：\n{}", 文),
+                                        Err(e) => format!("[搜索失敗] {}", e),
                                     }
-                                    _ => run_code(&工具.function, &證據路徑).await,
+                                } else {
+                                    run_code(&工具.function, &證據路徑).await
                                 };
                                 println!("[工具回報] {}", 執行結果.trim());
                                 let 工具回覆 = Message {
@@ -320,7 +318,6 @@ async fn 命令列模式() -> 結局<()> {
                     }
                 }
             }
-        }
     }
     Ok(())
 }
@@ -340,17 +337,17 @@ async fn run_code(術: &FunctionCall, 證據路徑: &str) -> String {
         "python" => (
             "docker.io/library/python:3.12-slim",
             format!(
-                "mkdir -p /app/ai_sandbox_evidence && \
-                 echo '{}' | base64 -d > /app/ai_sandbox_evidence/main.py && \
-                 python /app/ai_sandbox_evidence/main.py",
+                "mkdir -p /app/testwen2jian4 && \
+                 echo '{}' | base64 -d > /app/testwen2jian4/main.py && \
+                 python /app/testwen2jian4/main.py",
                 密文
             ),
         ),
         "rust" => (
             "docker.io/library/rust:1-slim-bookworm",
             format!(
-                "mkdir -p /app/ai_sandbox_evidence && \
-                 cd /app/ai_sandbox_evidence && \
+                "mkdir -p /app/testwen2jian4 && \
+                 cd /app/testwen2jian4 && \
                  ([ -f Cargo.toml ] || cargo init --name sandbox_proj -q) && \
                  echo '{}' | base64 -d > src/main.rs && \
                  cargo run --quiet",
