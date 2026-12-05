@@ -1,0 +1,8 @@
+/target
+/config.json
+/config copy.json
+/sessions.json
+/.workbuddy-ai/
+/.idea/
+/.vscode/
+/output/

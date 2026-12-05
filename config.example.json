@@ -1,0 +1,61 @@
+{
+  "backend": "coarena",
+  "coarena": {
+    "api_key": "",
+    "base_url": "https://coarena.ai/api/v1",
+    "model": "deepseek-v4-1-flash-1017",
+    "tools": "on"
+  },
+  "container": {
+    "use_podman": true,
+    "use_wsl": true
+  },
+  "deepseek": {
+    "api_key": "",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-flash",
+    "search_url": "https://api.deepseek.com/v1/tools",
+    "tools": "on"
+  },
+  "evidence_path": "/mnt/c/善",
+  "generic_provider": "groq",
+  "lmstudio": {
+    "host": "http://localhost:1234",
+    "model": "qwen/qwen3-vl-4b",
+    "tools": "啟"
+  },
+  "ollama": {
+    "api_key": "",
+    "host": "http://localhost:11434",
+    "model": "qwen2.5vl:7b",
+    "native": false,
+    "search_url": "https://ollama.com/api",
+    "tools": "auto"
+  },
+  "openrouter": {
+    "api_key": "",
+    "base_url": "https://openrouter.ai/api/v1",
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "tools": "on"
+  },
+  "providers": {
+    "groq": {
+      "api_key": "",
+      "base_url": "https://api.groq.com/openai/v1",
+      "model": "llama-3.3-70b-versatile",
+      "name": "Groq",
+      "tools": "on"
+    },
+    "together": {
+      "api_key": "",
+      "base_url": "https://api.together.xyz/v1",
+      "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+      "name": "Together AI",
+      "tools": "on"
+    }
+  },
+  "search_provider": "auto",
+  "timeout_secs": 300,
+  "tools": "auto",
+  "persist_sessions": true
+}
