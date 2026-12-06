@@ -54,9 +54,11 @@
 ```bash
 cargo build --release
 cp config.example.json config.json   # 填入 API 金鑰
-./target/release/coding_tools          # 圖形介面
+./target/release/coding_tools              # 圖形介面（Windows 為 coding_tools.exe）
 ./target/release/coding_tools --cli coarena   # 命令列模式
 ```
+
+`config.json` 的尋找順序是「執行檔旁 → 當前工作目錄」，所以把 exe 和設定檔放一起就能從任何地方啟動。
 
 ### 環境需求
 
@@ -75,7 +77,7 @@ cp config.example.json config.json   # 填入 API 金鑰
 | `true` | `false` | WSL 無容器 | 直接在 WSL 內執行，路徑自動轉為 `/mnt/c/...` |
 | `false` | `false` | Windows 無容器 | 透過 Git Bash 直接執行，檔案讀寫走原生 API |
 
-工作目錄 `evidence_path` 支援 `C:/xxx`（Windows 寫法）與 `/mnt/c/xxx`（WSL 寫法），程式會依當前環境自動換算，容器內統一是 `/app`。
+工作目錄 `evidence_path` 支援 `C:/xxx`（Windows 寫法）與 `/mnt/c/xxx`（WSL 寫法），程式會依當前環境自動換算，容器內統一是 `/app`。也支援 `%USERPROFILE%`、`$HOME`、`~` 展開，例如預設值 `%USERPROFILE%/coding_tools_workspace`；目錄不存在時會自動建立。
 
 ### 發行包差異
 
