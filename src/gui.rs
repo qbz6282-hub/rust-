@@ -23,6 +23,95 @@ use std::borrow::Cow;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
+// ==============================
+// 工作目錄瀏覽（切換磁碟與任意子目錄）
+// ==============================
+
+/// 列出可用磁碟代號（C:、D:…）。Windows 走 GetLogicalDrives，
+/// 比逐碟探測快且不會因光碟機／網路磁碟而卡住。
+fn 可用磁碟() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        let 遮罩 = unsafe { GetLogicalDrives() };
+        if 遮罩 != 0 {
+            return (0u32..26)
+                .filter(|i| 遮罩 & (1 << i) != 0)
+                .map(|i| format!("{}:", (b'A' + i as u8) as char))
+                .collect();
+        }
+        vec!["C:".to_string()]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec!["/".to_string()]
+    }
+}
+
+/// 列出目錄下的子目錄（已排序）。系統保留目錄與隱藏項不顯示，避免誤入而權限不足。
+fn 列出子目錄(路徑: &str) -> Vec<String> {
+    let mut 清單: Vec<String> = std::fs::read_dir(路徑)
+        .map(|讀| {
+            讀.flatten()
+                .filter(|項| 項.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|項| 項.file_name().to_string_lossy().to_string())
+                .filter(|名| {
+                    !名.starts_with('.')
+                        && !名.starts_with('$')
+                        && 名 != "System Volume Information"
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    清單.sort_by_key(|名| 名.to_lowercase());
+    清單
+}
+
+/// 上一層；碟根（C:/）維持不變
+fn 上層目錄(路徑: &str) -> String {
+    let 修剪 = 路徑.trim_end_matches('/');
+    if 修剪.len() <= 2 {
+        return format!("{}/", 修剪);
+    }
+    match 修剪.rfind('/') {
+        Some(2) => 修剪[..3].to_string(),
+        Some(位置) => 修剪[..位置].to_string(),
+        None => 修剪.to_string(),
+    }
+}
+
+/// 把使用者輸入的路徑正規化：反斜線轉正斜線、碟符轉大寫、碟根補斜線、去掉尾端多餘斜線
+fn 正規目錄(輸入: &str) -> String {
+    let p = 輸入.trim().replace('\\', "/");
+    if p.is_empty() {
+        return p;
+    }
+    // 碟符統一大寫，避免 c:\ 與 C:/ 顯示不一致
+    let p = if p.len() >= 2 && p.as_bytes()[1] == b':' {
+        let 大寫 = p.as_bytes()[0].to_ascii_uppercase() as char;
+        let mut 字串 = p.clone();
+        字串.replace_range(0..1, &大寫.to_string());
+        字串
+    } else {
+        p
+    };
+    // C: 這種只有碟符的寫法，補成 C:/
+    if p.len() == 2 && p.as_bytes()[1] == b':' {
+        return format!("{}/", p);
+    }
+    // 碟根（C:/）保留結尾斜線，否則 read_dir("C:") 會讀成該碟的當前目錄
+    if p.len() == 3 && p.as_bytes()[1] == b':' && p.ends_with('/') {
+        return p;
+    }
+    if p.len() > 1 {
+        p.trim_end_matches('/').to_string()
+    } else {
+        p
+    }
+}
+
 /// 讀取目前線程的常駐記憶體（Working Set, MB）。
 /// Windows 用 tasklist，Linux 用 /proc/self/status，皆為零外部依賴。
 #[allow(non_snake_case)]
@@ -64,7 +153,7 @@ fn 目前記憶體MB() -> String {
 }
 
 use crate::adapter::{self, 後端種類, 後端適配器, 工具策略};
-use crate::{結局, 對話請求, 對話響應, Message, 證據路徑, 讀取後端種類};
+use crate::{結局, 對話請求, 對話響應, Message, 讀取後端種類};
 
 const 最大工具步數: usize = 5;
 
@@ -296,7 +385,6 @@ fn 啟動背景工作(指令收: Receiver<指令>, 回報送: Sender<回報>, �
                 .unwrap_or_else(|| (vec![會話::新("預設會話")], 0));
             let 已恢復 = !會話集.is_empty() && 會話集.iter().any(|s| !s.訊息.is_empty() || !s.談資.is_empty());
             let mut 系統提示詞 = String::new();
-            let 證據路徑 = 證據路徑();
 
             // 啟動時的能力探測也是異步，但在這裡用 block_on 完全沒問題，因為這條執行緒本來就專門負責等待，不是畫圖的主執行緒。
             rt.block_on(adapter::預備工具能力(&用戶, &mut *適配器));
@@ -321,7 +409,6 @@ fn 啟動背景工作(指令收: Receiver<指令>, 回報送: Sender<回報>, �
                     &mut 目前,
                     &mut 系統提示詞,
                     &用戶,
-                    &證據路徑,
                     &回報送,
                     &上下文,
                 ));
@@ -339,7 +426,6 @@ async fn 處理指令(
     目前: &mut usize,
     系統提示詞: &mut String,
     用戶: &reqwest::Client,
-    證據路徑: &str,
     回報送: &Sender<回報>,
     ctx: &egui::Context,
 ) {
@@ -417,7 +503,7 @@ async fn 處理指令(
                             用戶,
                             &工具.function.name,
                             &工具.function.arguments,
-                            證據路徑,
+                            &adapter::證據路徑現值(),
                         ).await;
                         推送(
                             回報送,
@@ -624,6 +710,13 @@ pub struct GuiApp {
     顯示監控窗: bool,
     監控頁: u8,
 
+    顯示目錄窗: bool,
+    瀏覽路徑: String,
+    路徑輸入: String,
+    子目錄: Vec<String>,
+    已列路徑: String,
+    目錄訊息: String,
+
     用wsl: bool,
     用podman: bool,
 
@@ -663,6 +756,12 @@ impl GuiApp {
             顯示搜索窗: false,
             顯示監控窗: false,
             監控頁: 0,
+            顯示目錄窗: false,
+            瀏覽路徑: adapter::工作目錄顯示(),
+            路徑輸入: String::new(),
+            子目錄: Vec::new(),
+            已列路徑: String::new(),
+            目錄訊息: String::new(),
             用wsl: adapter::環境狀態().0,
             用podman: adapter::環境狀態().1,
             顯示談資窗: false,
@@ -758,34 +857,63 @@ impl eframe::App for GuiApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label("後端");
                 let 原本 = self.選定後端;
+                let 原本供應商 = self.選定供應商.clone();
+                let mut 切換 = false;
                 egui::ComboBox::from_id_salt("後端選單")
                     .selected_text(match self.選定後端 {
-                        後端種類::Ollama => "ollama",
-                        後端種類::LMStudio => "lmstudio",
-                        後端種類::OpenRouter => "openrouter",
-                        後端種類::DeepSeek => "deepseek",
-                        後端種類::Coarena => "coarena",
-                        後端種類::通用 => "通用後端",
+                        後端種類::Ollama => "ollama".to_string(),
+                        後端種類::LMStudio => "lmstudio".to_string(),
+                        後端種類::OpenRouter => "openrouter".to_string(),
+                        後端種類::DeepSeek => "deepseek".to_string(),
+                        後端種類::Coarena => "coarena".to_string(),
+                        後端種類::通用 => {
+                            if self.選定供應商.is_empty() {
+                                "通用（未指定）".to_string()
+                            } else {
+                                format!("通用：{}", self.選定供應商)
+                            }
+                        }
                     })
-                    .width(110.0)
+                    .width(130.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.選定後端, 後端種類::Ollama, "ollama");
-                        ui.selectable_value(&mut self.選定後端, 後端種類::LMStudio, "lmstudio");
-                        ui.selectable_value(&mut self.選定後端, 後端種類::OpenRouter, "openrouter");
-                        ui.selectable_value(&mut self.選定後端, 後端種類::DeepSeek, "deepseek");
-                        ui.selectable_value(&mut self.選定後端, 後端種類::Coarena, "coarena");
+                        for (種類, 文字) in [
+                            (後端種類::Ollama, "ollama"),
+                            (後端種類::LMStudio, "lmstudio"),
+                            (後端種類::OpenRouter, "openrouter"),
+                            (後端種類::DeepSeek, "deepseek"),
+                            (後端種類::Coarena, "coarena"),
+                        ] {
+                            if ui.selectable_value(&mut self.選定後端, 種類, 文字).clicked() {
+                                切換 = true;
+                            }
+                        }
                         ui.separator();
                         ui.label(egui::RichText::new("通用（providers）").italics().weak());
-                        let 供應商 = adapter::通用供應商清單();
+                        let 供應商 = adapter::通用供應商選項();
                         if 供應商.is_empty() {
                             ui.label(egui::RichText::new("（config.json 尚無 providers）").small().weak());
                         } else {
-                            for 名 in &供應商 {
-                                ui.selectable_value(&mut self.選定後端, 後端種類::通用, 名);
+                            // 通用後端的所有項目共用同一個 enum 變體，若用 selectable_value
+                            // 會全部亮起；改以「供應商鍵」判斷選取狀態。
+                            for (鍵, 顯示名) in &供應商 {
+                                let 已選 = self.選定後端 == 後端種類::通用
+                                    && self.選定供應商 == *鍵;
+                                let 標籤 = if 顯示名 == 鍵 {
+                                    鍵.clone()
+                                } else {
+                                    format!("{}（{}）", 顯示名, 鍵)
+                                };
+                                if ui.selectable_label(已選, 標籤).clicked() {
+                                    self.選定後端 = 後端種類::通用;
+                                    self.選定供應商 = 鍵.clone();
+                                    切換 = true;
+                                }
                             }
                         }
                     });
-                if self.選定後端 != 原本 && !self.忙碌 {
+                let 真的切換 = 切換
+                    && (self.選定後端 != 原本 || self.選定供應商 != 原本供應商);
+                if 真的切換 && !self.忙碌 {
                     adapter::設值("", "generic_provider", &self.選定供應商);
                     let _ = self.指令送.send(指令::切換後端(self.選定後端));
                 }
@@ -850,6 +978,25 @@ impl eframe::App for GuiApp {
                     });
                 if self.用podman != 原podman {
                     adapter::設環境(self.用wsl, self.用podman);
+                }
+
+                ui.separator();
+                let 目前目錄 = adapter::工作目錄顯示();
+                let 顯示 = if 目前目錄.chars().count() > 28 {
+                    format!("…{}", 目前目錄.chars().rev().take(26).collect::<String>().chars().rev().collect::<String>())
+                } else {
+                    目前目錄.clone()
+                };
+                if ui
+                    .button(format!("工作目錄：{}", 顯示))
+                    .on_hover_text(format!("容器內 /app 對應本機 {}\n點擊可切換磁碟與任意子目錄", 目前目錄))
+                    .clicked()
+                {
+                    self.瀏覽路徑 = 目前目錄;
+                    self.路徑輸入 = self.瀏覽路徑.clone();
+                    self.已列路徑.clear();
+                    self.目錄訊息.clear();
+                    self.顯示目錄窗 = true;
                 }
 
                 ui.separator();
@@ -1059,6 +1206,7 @@ impl eframe::App for GuiApp {
                         ui.label(format!("目前環境：{} + {}",
                             狀態["作業系統"].as_str().unwrap_or("?"),
                             狀態["沙箱"].as_str().unwrap_or("?")));
+                        ui.label(format!("工作目錄（容器內 /app）：{}", adapter::工作目錄顯示()));
                         ui.separator();
                         ui.label("容器生命週期統計：");
                         ui.label(format!("執行次數：{}", 狀態["容器執行次數"].as_u64().unwrap_or(0)));
@@ -1071,6 +1219,98 @@ impl eframe::App for GuiApp {
                         ui.heading(狀態["最近容器狀態"].as_str().unwrap_or("未知"));
                     }
                 }
+            });
+
+        egui::Window::new("工作目錄（容器內 /app 的來源）")
+            .open(&mut self.顯示目錄窗)
+            .default_size([540.0, 420.0])
+            .resizable(true)
+            .show(ui.ctx(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("磁碟");
+                    for 碟 in 可用磁碟() {
+                        let 根 = if 碟.ends_with('/') { 碟.clone() } else { format!("{}/", 碟) };
+                        let 在此碟 = self.瀏覽路徑 == 根 || self.瀏覽路徑.starts_with(&根);
+                        if ui.selectable_label(在此碟, 碟.clone()).clicked() {
+                            self.瀏覽路徑 = 根;
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    if ui.button("上層").clicked() {
+                        self.瀏覽路徑 = 上層目錄(&self.瀏覽路徑);
+                    }
+                    if ui.button("重新整理").clicked() {
+                        self.已列路徑.clear();
+                    }
+                    ui.label(egui::RichText::new(&self.瀏覽路徑).strong());
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("路徑");
+                    let 編輯 = ui.add(
+                        egui::TextEdit::singleline(&mut self.路徑輸入)
+                            .desired_width(330.0)
+                            .hint_text("例：D:/專案/資料"),
+                    );
+                    let 前往 = ui.button("前往").clicked()
+                        || (編輯.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if 前往 {
+                        let 正規 = 正規目錄(&self.路徑輸入);
+                        if std::path::Path::new(&正規).is_dir() {
+                            self.瀏覽路徑 = 正規;
+                            self.目錄訊息.clear();
+                        } else {
+                            self.目錄訊息 = format!("目錄不存在：{}", 正規);
+                        }
+                    }
+                });
+
+                ui.separator();
+                if self.已列路徑 != self.瀏覽路徑 {
+                    self.子目錄 = 列出子目錄(&self.瀏覽路徑);
+                    self.已列路徑 = self.瀏覽路徑.clone();
+                    self.路徑輸入 = self.瀏覽路徑.clone();
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(210.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.子目錄.is_empty() {
+                            ui.label(egui::RichText::new("（無子目錄或無法讀取）").weak());
+                        } else {
+                            for 名 in &self.子目錄 {
+                                if ui.selectable_label(false, format!("▸ {}", 名)).clicked() {
+                                    self.瀏覽路徑 = if self.瀏覽路徑.ends_with('/') {
+                                        format!("{}{}", self.瀏覽路徑, 名)
+                                    } else {
+                                        format!("{}/{}", self.瀏覽路徑, 名)
+                                    };
+                                }
+                            }
+                        }
+                    });
+
+                ui.separator();
+                ui.label(format!("容器內 /app  ⇄  本機 {}", self.瀏覽路徑));
+                ui.horizontal(|ui| {
+                    if ui.button("選定此目錄").clicked() {
+                        if std::path::Path::new(&self.瀏覽路徑).is_dir() {
+                            adapter::設證據路徑(&self.瀏覽路徑);
+                            self.目錄訊息 = "已套用，後續工具呼叫立即生效".to_string();
+                            self.聊天記錄.push(format!(
+                                "[系統] 工作目錄已切換為 {}（容器內 /app）",
+                                self.瀏覽路徑
+                            ));
+                        } else {
+                            self.目錄訊息 = "目錄不存在，無法套用".to_string();
+                        }
+                    }
+                    if !self.目錄訊息.is_empty() {
+                        ui.label(egui::RichText::new(&self.目錄訊息).small().weak());
+                    }
+                });
             });
 
         egui::Panel::bottom("輸入列").show(ui, |ui| {
@@ -1185,5 +1425,25 @@ mod 測試 {
         let 結果 = 組裝系統提示詞("", "背景脈絡");
         assert!(結果.starts_with("<shared_memory>"));
         assert!(!結果.contains("\n\n<shared_memory>"));
+    }
+
+    #[test]
+    fn 目錄路徑正規化() {
+        assert_eq!(正規目錄(r"D:\專案\資料"), "D:/專案/資料");
+        assert_eq!(正規目錄("D:"), "D:/");
+        assert_eq!(正規目錄("D:/"), "D:/");
+        assert_eq!(正規目錄("D:/專案/"), "D:/專案");
+        // 使用者可能直接輸入碟根
+        assert_eq!(正規目錄(r"C:\"), "C:/");
+        assert_eq!(正規目錄("c:"), "C:/");
+        assert_eq!(正規目錄("  c:/  "), "C:/");
+    }
+
+    #[test]
+    fn 上層目錄逐級回退() {
+        assert_eq!(上層目錄("D:/專案/資料"), "D:/專案");
+        assert_eq!(上層目錄("D:/專案"), "D:/");
+        assert_eq!(上層目錄("D:/"), "D:/");
+        assert_eq!(上層目錄("C:/Users/acer"), "C:/Users");
     }
 }

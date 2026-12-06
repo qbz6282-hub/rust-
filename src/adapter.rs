@@ -42,6 +42,38 @@ static 容器失敗次數: AtomicU64 = AtomicU64::new(0);
 static 容器熔斷次數: AtomicU64 = AtomicU64::new(0);
 static 最近容器狀態: Mutex<String> = Mutex::new(String::new());
 
+// 工作目錄（容器內 /app 的掛載來源）。設定值() 走 OnceLock 快取，
+// 無法在執行期變更，因此另設一層可覆寫的鎖，GUI 切換磁碟／目錄時即時生效。
+static 證據覆寫: Mutex<Option<String>> = Mutex::new(None);
+
+/// 目前生效的工作目錄；未覆寫時回退到 config.json 的 evidence_path
+pub fn 證據路徑現值() -> String {
+    if let Ok(鎖) = 證據覆寫.lock() {
+        if let Some(路徑) = 鎖.as_ref() {
+            return 路徑.clone();
+        }
+    }
+    設定值("", "evidence_path", "AI_EVIDENCE_PATH", "C:/善")
+}
+
+/// GUI 顯示用：一律換成 Windows 寫法（/mnt/c/善 → C:/善），
+/// 否則目錄瀏覽器拿到 /mnt/... 這種路徑會開不起來。
+pub fn 工作目錄顯示() -> String {
+    轉為windows路徑(&證據路徑現值())
+}
+
+/// 切換工作目錄：更新記憶體中的覆寫值並寫回 config.json
+pub fn 設證據路徑(路徑: &str) {
+    let 正規 = 路徑.trim().replace('\\', "/");
+    if 正規.is_empty() {
+        return;
+    }
+    if let Ok(mut 鎖) = 證據覆寫.lock() {
+        *鎖 = Some(正規.clone());
+    }
+    設值("", "evidence_path", &正規);
+}
+
 /// GUI 監控按鈕用：回傳目前攔截與容器生命週期統計
 pub fn 執行狀態快照() -> Value {
     let 最近 = 最近容器狀態.lock()
@@ -1042,6 +1074,32 @@ pub fn 建立通用後端(供應商: &str) -> 結局<Box<dyn 後端適配器>> {
 }
 
 /// 列出 config 中所有已設定的通用供應商名稱（供 CLI／GUI 選單用）
+/// 供應商下拉用：(鍵, 顯示名)。顯示名取自 providers.<鍵>.name，缺省則用鍵本身
+pub fn 通用供應商選項() -> Vec<(String, String)> {
+    let 最新: Value = std::fs::read_to_string("config.json")
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| 全域設定().clone());
+    let mut 清單: Vec<(String, String)> = 最新
+        .pointer("/providers")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(鍵, 節點)| {
+                    let 名 = 節點
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(鍵);
+                    (鍵.clone(), 名.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    清單.sort_by(|a, b| a.0.cmp(&b.0));
+    清單
+}
+
 pub fn 通用供應商清單() -> Vec<String> {
     std::fs::read_to_string("config.json").ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -1125,9 +1183,8 @@ pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>>
         }
         後端種類::通用 => {
             // 通用後端可能剛被 GUI 切換過，直接重讀 config.json 避免 OnceLock 快取舊值
-            let 供應商 = env::var("GENERIC_PROVIDER").ok().unwrap_or_else(|| {
-                std::fs::read_to_string("config.json")
-                    .ok()
+            let 供應商 = std::fs::read_to_string("config.json").ok().unwrap_or_else(|| {
+            env::var("GENERIC_PROVIDER").ok()
                     .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                     .and_then(|v| v.get("generic_provider").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or_default()
@@ -1296,6 +1353,94 @@ fn 轉為wsl路徑(路徑: &str) -> String {
     p
 }
 
+/// 反向轉換：/mnt/c/善 → C:/善。config 可能存著 WSL 路徑，
+/// 切到 Windows 模式時若不轉換，掛載來源在 Windows 上並不存在。
+fn 轉為windows路徑(路徑: &str) -> String {
+    let p = 路徑.replace('\\', "/");
+    if p.len() >= 6 {
+        let 小寫 = p.to_ascii_lowercase();
+        if let Some(餘) = 小寫.strip_prefix("/mnt/") {
+            let 位元 = 餘.as_bytes();
+            if 位元.len() == 1 && 位元[0].is_ascii_alphabetic() {
+                return format!("{}:/", (位元[0] as char).to_ascii_uppercase());
+            }
+            if 位元.len() > 1 && 位元[1] == b'/' && 位元[0].is_ascii_alphabetic() {
+                let 碟 = (位元[0] as char).to_ascii_uppercase();
+                return format!("{}:{}", 碟, &p[6..]);
+            }
+        }
+    }
+    p
+}
+
+/// Windows 無 Podman 模式沒有容器，容器內的 /app 不存在，
+/// 需改用 Git Bash 的路徑寫法（C:/善 → /c/善）。
+fn 轉為gitbash路徑(路徑: &str) -> String {
+    let p = 轉為windows路徑(路徑);
+    if p.len() >= 2 && p.as_bytes()[1] == b':' {
+        let 碟 = p.as_bytes()[0].to_ascii_lowercase() as char;
+        return format!("/{}{}", 碟, &p[2..]);
+    }
+    p
+}
+
+/// 把工具指令中的 /app 換成實際根目錄。只認 /app 後接邊界字元，
+/// 避免把 /application 這類字串誤改。
+fn 取代掛載點(指令: &str, 根: &str) -> String {
+    if 根 == "/app" {
+        return 指令.to_string();
+    }
+    let mut 出 = String::with_capacity(指令.len());
+    let mut 剩 = 指令;
+    while let Some(位置) = 剩.find("/app") {
+        let 後續 = &剩[位置 + 4..];
+        let 是邊界 = 後續
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(true);
+        出.push_str(&剩[..位置]);
+        if 是邊界 {
+            出.push_str(根);
+        } else {
+            出.push_str("/app");
+        }
+        剩 = 後續;
+    }
+    出.push_str(剩);
+    出
+}
+
+/// 尋找可用的 bash（Git Bash）。學校電腦沒有 WSL／Podman 時，
+/// 工具指令仍是 bash 語法，必須靠 Git Bash 才跑得動。
+fn 找bash() -> Option<&'static str> {
+    static 快取: OnceLock<Option<String>> = OnceLock::new();
+    快取
+        .get_or_init(|| {
+            if let Ok(自訂) = env::var("GIT_BASH") {
+                if std::path::Path::new(&自訂).is_file() {
+                    return Some(自訂);
+                }
+            }
+            for 候選 in [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+            ] {
+                if std::path::Path::new(候選).is_file() {
+                    return Some(候選.to_string());
+                }
+            }
+            let 可用 = std::process::Command::new("bash")
+                .args(["-c", "exit 0"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            可用.then(|| "bash".to_string())
+        })
+        .as_deref()
+}
+
 /// 掛載後綴判斷：由工具的「宣告意圖」決定，不猜測指令內容。
 /// - read_file 語意上純讀 → :ro（OS 層強制唯讀，即使 prompt injection 也寫不進去）
 /// - write_file / bash 語意上需要寫入 → 空字串（可寫）
@@ -1311,97 +1456,147 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
     let 指令密文 = general_purpose::STANDARD.encode(容器內指令.as_bytes());
     let 安全指令 = format!("echo '{}' | base64 -d | bash", 指令密文);
 
-    let (程式, 參數, 模式名): (&str, Vec<String>, &str) = match (用wsl, 用podman) {
-        // ① WSL + Podman（原預設，最安全）
-        (true, true) => {
-            let 掛載 = format!("{}:/app{}", 轉為wsl路徑(證據路徑), 後綴);
-            (
-                "wsl.exe",
-                vec![
+    // 學校環境（Windows、無 Podman）靠 Git Bash 執行；找不到就直接說明，不要送出必定失敗的 cmd
+    let git_bash = if !用wsl && !用podman { 找bash() } else { None };
+    if !用wsl && !用podman && git_bash.is_none() {
+        容器失敗次數.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = "啟動失敗（找不到 Git Bash）".to_string();
+        }
+        return "[錯誤] Windows 無 Podman 模式需要 Git Bash（工具指令為 bash 語法，cmd 無法執行）。\n\
+                請安裝 Git for Windows，或設定環境變數 GIT_BASH 指向 bash.exe；\
+                也可以切換為 WSL 模式。"
+            .to_string();
+    }
+
+    // 資源限制在部分環境（WSL 無 systemd user session）會讓 podman 直接失敗，
+    // 因此參數組裝做成可關閉限制的閉包，必要時退讓重試。
+    let 組參數 = |含限制: bool| -> (String, Vec<String>, &'static str) {
+        let 限制: Vec<String> = if 含限制 {
+            vec!["--memory=512m".into(), "--cpus=1.0".into()]
+        } else {
+            Vec::new()
+        };
+        match (用wsl, 用podman) {
+            // ① WSL + Podman（原預設，最安全）
+            (true, true) => {
+                let 掛載 = format!("{}:/app{}", 轉為wsl路徑(證據路徑), 後綴);
+                let mut 參數: Vec<String> = vec![
                     "-d".into(), distro.clone(), "--".into(),
                     "podman".into(), "run".into(), "--rm".into(),
-                    "--memory=512m".into(), "--cpus=1.0".into(),
+                ];
+                參數.extend(限制);
+                參數.extend(vec![
                     "-v".into(), 掛載, "-w".into(), "/app".into(),
                     映像.into(), "bash".into(), "-c".into(), 安全指令.clone(),
-                ],
-                "WSL + Podman 沙箱",
-            )
-        }
-        // ② Windows + Podman（Windows 本機裝了 Podman）
-        (false, true) => {
-            let 掛載 = format!("{}:/app{}", 證據路徑, 後綴);
-            (
-                "podman",
-                vec![
-                    "run".into(), "--rm".into(),"--memory=512m".into(),"--cpus=1.0".into(),
+                ]);
+                ("wsl.exe".to_string(), 參數, "WSL + Podman 沙箱")
+            }
+            // ② Windows + Podman（Windows 本機裝了 Podman）
+            (false, true) => {
+                // Podman 以 ':' 切分掛載來源與目標，磁碟符的冒號必須靠正斜線路徑才不會被誤判
+                let 來源 = 轉為windows路徑(證據路徑);
+                let 掛載 = format!("{}:/app{}", 來源, 後綴);
+                let mut 參數: Vec<String> = vec!["run".into(), "--rm".into()];
+                參數.extend(限制);
+                參數.extend(vec![
                     "-v".into(), 掛載, "-w".into(), "/app".into(),
                     映像.into(), "bash".into(), "-c".into(), 安全指令.clone(),
-                ],
-                "Windows + Podman 沙箱",
-            )
-        }
-        // ③ WSL + 無 Podman（在 WSL shell 直接執行，無容器隔離）
-        (true, false) => {
-            let 工作目錄 = 轉為wsl路徑(證據路徑);
-            let 指令 = format!("cd '{}' && {}", 工作目錄, 安全指令);
-            (
-                "wsl.exe",
-                vec!["-d".into(), distro.clone(), "--".into(), "bash".into(), "-c".into(), 指令],
-                "WSL 本機（無沙箱）",
-            )
-        }
-        // ④ Windows + 無 Podman（學校環境：Windows 本機直接執行）
-        (false, false) => {
-            (
-                "cmd.exe",
-                vec!["/C".into(), "cd /d".into(), 證據路徑.into(), "&&".into(), 容器內指令.into()],
-                "Windows 本機（無沙箱）",
-            )
+                ]);
+                ("podman".to_string(), 參數, "Windows + Podman 沙箱")
+            }
+            // ③ WSL + 無 Podman（在 WSL shell 直接執行，無容器隔離）
+            (true, false) => {
+                // 沒有容器就沒有 /app，改用工作目錄的真實 WSL 路徑
+                let 根 = 轉為wsl路徑(證據路徑);
+                let 內層 = format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根));
+                let 密文 = general_purpose::STANDARD.encode(內層.as_bytes());
+                let 指令 = format!("echo '{}' | base64 -d | bash", 密文);
+                (
+                    "wsl.exe".to_string(),
+                    vec!["-d".into(), distro.clone(), "--".into(), "bash".into(), "-c".into(), 指令],
+                    "WSL 本機（無沙箱）",
+                )
+            }
+            // ④ Windows + 無 Podman（學校環境：以 Git Bash 在 Windows 本機直接執行）
+            (false, false) => {
+                let 根 = 轉為gitbash路徑(證據路徑);
+                let 完整 = format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根));
+                (
+                    git_bash.unwrap_or("bash").to_string(),
+                    vec!["-c".into(), 完整],
+                    "Windows 本機（Git Bash，無沙箱）",
+                )
+            }
         }
     };
 
     let 熔斷秒數: u64 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30")
         .parse().unwrap_or(30);
     容器執行次數.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut 最近) = 最近容器狀態.lock() {
-        *最近 = format!("執行中（{}）", 模式名);
-    }
-    let 執行 = tokio::process::Command::new(程式).args(&參數).output();
-    let 結果 = match tokio::time::timeout(std::time::Duration::from_secs(熔斷秒數), 執行).await {
-        Ok(Ok(輸出)) => {
-            let 標準輸出 = String::from_utf8_lossy(&輸出.stdout);
-            let 標準錯誤 = String::from_utf8_lossy(&輸出.stderr);
-            let 狀態碼 = 輸出.status.code().unwrap_or(-1);
-            if 狀態碼 == 0 {
-                容器成功次數.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut 最近) = 最近容器狀態.lock() {
-                    *最近 = format!("已結束（{}，執行成功）", 模式名);
-                }
-                format!("執行成功 (狀態碼 0):\n{}", 標準輸出)
+    let mut 退讓 = false;
+    loop {
+        let (程式, 參數, 模式名) = 組參數(!退讓);
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = if 退讓 {
+                format!("執行中（{}，已停用資源限制）", 模式名)
             } else {
+                format!("執行中（{}）", 模式名)
+            };
+        }
+        let 執行 = tokio::process::Command::new(&程式).args(&參數).output();
+        match tokio::time::timeout(std::time::Duration::from_secs(熔斷秒數), 執行).await {
+            Ok(Ok(輸出)) => {
+                let 標準輸出 = String::from_utf8_lossy(&輸出.stdout);
+                let 標準錯誤 = String::from_utf8_lossy(&輸出.stderr);
+                let 狀態碼 = 輸出.status.code().unwrap_or(-1);
+                // cgroup 不可用時 --memory/--cpus 會讓 podman 啟動即失敗；
+                // 移除限制再試一次，總比整個沙箱不能用好。
+                if 狀態碼 != 0 && !退讓 && 標準錯誤.contains("cgroup") {
+                    退讓 = true;
+                    continue;
+                }
+                if 狀態碼 == 0 {
+                    容器成功次數.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut 最近) = 最近容器狀態.lock() {
+                        *最近 = format!("已結束（{}，執行成功）", 模式名);
+                    }
+                    let 備註 = if 退讓 {
+                        "\n[注意] 此環境不支援 cgroup 資源限制，本次未套用 --memory／--cpus"
+                    } else {
+                        ""
+                    };
+                    break format!("執行成功 (狀態碼 0):\n{}{}", 標準輸出, 備註);
+                } else {
+                    容器失敗次數.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut 最近) = 最近容器狀態.lock() {
+                        *最近 = format!("已結束（{}，執行失敗）", 模式名);
+                    }
+                    break format!(
+                        "執行失敗 (狀態碼 {}):\n標準輸出:\n{}\n標準錯誤:\n{}",
+                        狀態碼, 標準輸出, 標準錯誤
+                    );
+                }
+            }
+            Ok(Err(e)) => {
                 容器失敗次數.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut 最近) = 最近容器狀態.lock() {
-                    *最近 = format!("已結束（{}，執行失敗）", 模式名);
+                    *最近 = "啟動失敗".to_string();
                 }
-                format!("執行失敗 (狀態碼 {}):\n標準輸出:\n{}\n標準錯誤:\n{}", 狀態碼, 標準輸出, 標準錯誤)
+                break format!("無法啟動 {} : {}", 模式名, e);
+            }
+            Err(_) => {
+                容器熔斷次數.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut 最近) = 最近容器狀態.lock() {
+                    *最近 = format!("已熔斷（{}，超過 {} 秒）", 模式名, 熔斷秒數);
+                }
+                break format!(
+                    "[熔斷] {} 執行超過 {} 秒已強制終止（無窮迴圈防護）",
+                    模式名, 熔斷秒數
+                );
             }
         }
-        Ok(Err(e)) => {
-            容器失敗次數.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut 最近) = 最近容器狀態.lock() {
-                *最近 = "啟動失敗".to_string();
-            }
-            format!("無法啟動 {} : {}", 模式名, e)
-        }
-        Err(_) => {
-            容器熔斷次數.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut 最近) = 最近容器狀態.lock() {
-                *最近 = format!("已熔斷（{}，超過 {} 秒）", 模式名, 熔斷秒數);
-            }
-            format!("[熔斷] {} 執行超過 {} 秒已強制終止（無窮迴圈防護）", 模式名, 熔斷秒數)
-        }
-    };
-    結果
+    }
 }
 
 pub async fn 執行網頁搜索(用戶: &Client, 查詢: &str, 最大筆數: u32) -> 結局<String> {
@@ -1778,6 +1973,15 @@ mod 測試 {
         assert_eq!(轉為wsl路徑("C:/善"), "/mnt/c/善");
         assert_eq!(轉為wsl路徑(r"C:\Users\acer"), "/mnt/c/Users/acer");
         assert_eq!(轉為wsl路徑("/mnt/c/善"), "/mnt/c/善");
+    }
+
+    #[test]
+    fn wsl路徑轉windows路徑() {
+        assert_eq!(轉為windows路徑("/mnt/c/善"), "C:/善");
+        assert_eq!(轉為windows路徑("/mnt/d/專案/資料"), "D:/專案/資料");
+        assert_eq!(轉為windows路徑("/mnt/c"), "C:/");
+        assert_eq!(轉為windows路徑("D:/專案"), "D:/專案");
+        assert_eq!(轉為windows路徑(r"C:\善"), "C:/善");
     }
 
     #[test]

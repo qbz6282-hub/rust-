@@ -112,9 +112,10 @@ struct FunctionCall {
 
 // ================= 後端選擇 =================
 
-/// Podman 沙箱掛載來源；可用 config.json 的 evidence_path 或 AI_EVIDENCE_PATH 覆寫
+/// Podman 沙箱掛載來源（容器內的 /app）；可用 config.json 的 evidence_path 或 AI_EVIDENCE_PATH 覆寫。
+/// GUI 切換磁碟／目錄後由 adapter 的覆寫值優先，故委派給 `證據路徑現值()`。
 pub(crate) fn 證據路徑() -> String {
-    adapter::設定值("", "evidence_path", "AI_EVIDENCE_PATH", "C:/善")
+    adapter::證據路徑現值()
 }
 
 /// 優先順序：命令列第一個參數 > AI_BACKEND > config.json 的 backend > 預設 ollama
