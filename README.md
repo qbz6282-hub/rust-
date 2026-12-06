@@ -5,9 +5,12 @@
 ## 核心特性
 
 - **多後端統一適配**：OpenRouter、Ollama、LM Studio、DeepSeek、Coarena，以及任意 OpenAI 相容供應商（只需設定 `base_url` + `api_key` + `model`）
-- **四大原子工具**：`bash`、`read_file`、`write_file`、`web_search`，模型可自主呼叫並依錯誤回饋多輪自我修正（上限 5 步）
+- **五大原子工具**：`bash`、`read_file`、`write_file`、`web_search`、`fetch_url`，模型可自主呼叫並依錯誤回饋多輪自我修正（上限 5 步）
+- **四種執行環境**：WSL+Podman、Windows+Podman、WSL 無容器、Windows 無容器（Git Bash），可在介面一鍵切換，工具描述會同步反映當前環境
 - **三層縱深防禦**：路徑穿越阻斷、高風險指令黑名單、Podman 容器隔離（含 30 秒超時熔斷）
 - **依工具意圖動態掛載**：`read_file` 強制唯讀（`:ro`），寫入類工具才開放寫入
+- **任意磁碟與目錄**：內建目錄瀏覽器，可切換 C:/D: 等任意磁碟及其子目錄，執行期即時生效
+- **腳本走 stdin**：避開 Windows 命令列 32767 字元上限，寫入大檔案不再被截斷
 - **跨輪次談資**：以 `<shared_memory>` 標籤注入系統提示詞，支援追加與重寫兩種模式
 - **多會話管理**：各自獨立的上下文與談資，可選持久化至 `sessions.json`
 - **零拷貝解析**：API 回應以 `Cow<'a, str>` 借用網路緩衝區，無差異時原樣回傳
@@ -61,6 +64,28 @@ cp config.example.json config.json   # 填入 API 金鑰
 - 沙箱（可選）：Podman，或 WSL2 + Podman
 - 無沙箱時可切換為本機直接執行（安全性較低，僅建議於受控環境使用）
 
+### 四種執行環境
+
+`config.json` 的 `container` 節點決定環境，介面上亦可直接切換：
+
+| `use_wsl` | `use_podman` | 環境 | 說明 |
+|---|---|---|---|
+| `true` | `true` | WSL + Podman | 需先安裝 WSL2 發行版與 podman |
+| `false` | `true` | Windows + Podman | 使用 Windows 版 podman，會自動啟動 `podman machine` |
+| `true` | `false` | WSL 無容器 | 直接在 WSL 內執行，路徑自動轉為 `/mnt/c/...` |
+| `false` | `false` | Windows 無容器 | 透過 Git Bash 直接執行，檔案讀寫走原生 API |
+
+工作目錄 `evidence_path` 支援 `C:/xxx`（Windows 寫法）與 `/mnt/c/xxx`（WSL 寫法），程式會依當前環境自動換算，容器內統一是 `/app`。
+
+### 發行包差異
+
+| 檔案 | 內容 |
+|---|---|
+| `coding_tools-vX.Y.Z-windows-x64.zip` | `coding_tools.exe` + `config.json`，需自備 Podman／WSL／Git Bash |
+| `coding_tools-vX.Y.Z-windows-x64-podman.zip` | 同上，另附可攜版 `podman\`，解壓即具備 Windows+Podman 環境 |
+
+整合版會優先使用 exe 旁的 `podman\podman.exe`；首次執行容器工具時會自動 `podman machine init`（需下載 VM 映像，約數分鐘）並啟動，之後閒置會自行停止、再次使用時自動喚醒。
+
 ## 設定
 
 複製 `config.example.json` 為 `config.json` 後填入金鑰。`config.json` 已被 `.gitignore` 排除，不會進版控。
@@ -87,6 +112,7 @@ cp config.example.json config.json   # 填入 API 金鑰
 | `模型 <名稱>` | 覆寫模型 |
 | `工具 on\|off\|auto` | 工具策略 |
 | `清空` | 清空當前會話 |
+| `診斷` | 印出環境自檢報告（路徑換算、podman／Git Bash 偵測、實跑 `pwd`） |
 
 ## 授權
 

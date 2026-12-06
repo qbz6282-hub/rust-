@@ -17,7 +17,7 @@
     "search_url": "https://api.deepseek.com/v1/tools",
     "tools": "on"
   },
-  "evidence_path": "/mnt/c/善",
+  "evidence_path": "%USERPROFILE%/coding_tools_workspace",
   "generic_provider": "groq",
   "lmstudio": {
     "host": "http://localhost:1234",

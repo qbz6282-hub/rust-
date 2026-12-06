@@ -266,6 +266,11 @@ async fn 命令列模式() -> 結局<()> {
             }
             continue;
         }
+
+        if 提示詞.trim() == "診斷" {
+            println!("{}", adapter::診斷報告().await);
+            continue;
+        }
         if let Some(查詢) = 提示詞.strip_prefix("搜索 ").or_else(|| 提示詞.strip_prefix("搜尋 ")) {
             if 查詢.trim().is_empty() {
                 eprintln!("用法：搜索 <關鍵字>");

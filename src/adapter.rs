@@ -28,7 +28,7 @@ use base64::{engine::general_purpose, Engine as _};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::env;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -41,10 +41,49 @@ static 容器成功次數: AtomicU64 = AtomicU64::new(0);
 static 容器失敗次數: AtomicU64 = AtomicU64::new(0);
 static 容器熔斷次數: AtomicU64 = AtomicU64::new(0);
 static 最近容器狀態: Mutex<String> = Mutex::new(String::new());
+/// 這個環境是否支援 cgroup 資源限制；不支援時就不再帶 --memory／--cpus
+static CGROUP可用: AtomicBool = AtomicBool::new(true);
 
 // 工作目錄（容器內 /app 的掛載來源）。設定值() 走 OnceLock 快取，
 // 無法在執行期變更，因此另設一層可覆寫的鎖，GUI 切換磁碟／目錄時即時生效。
 static 證據覆寫: Mutex<Option<String>> = Mutex::new(None);
+
+/// 展開路徑中的環境變數與 `~`：`%USERPROFILE%/work`、`$HOME/work`、`~/work`。
+/// 發行包的預設值用 `%USERPROFILE%` 寫，使用者解壓到哪台機器都能直接用。
+fn 展開路徑(原始: &str) -> String {
+    let mut 結果 = 原始.trim().replace('\\', "/");
+    // %VAR% 形式（Windows 慣用）
+    while let (Some(左), Some(右)) = (結果.find('%'), 結果.rfind('%')) {
+        if 左 >= 右 {
+            break;
+        }
+        let 名 = 結果[左 + 1..右].to_string();
+        match std::env::var(&名) {
+            Ok(值) => 結果 = format!("{}{}{}", &結果[..左], 值.replace('\\', "/"), &結果[右 + 1..]),
+            Err(_) => break,
+        }
+    }
+    // $VAR 形式
+    if let Some(尾) = 結果.strip_prefix('$') {
+        let (名, 剩) = match 尾.find('/') {
+            Some(位) => (&尾[..位], &尾[位..]),
+            None => (尾, ""),
+        };
+        if let Ok(值) = std::env::var(名) {
+            return format!("{}{}", 值.replace('\\', "/"), 剩);
+        }
+    }
+    // ~ 形式
+    if let Some(尾) = 結果.strip_prefix('~') {
+        let 家 = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default();
+        if !家.is_empty() {
+            return format!("{}{}", 家.replace('\\', "/"), 尾);
+        }
+    }
+    結果
+}
 
 /// 目前生效的工作目錄；未覆寫時回退到 config.json 的 evidence_path
 pub fn 證據路徑現值() -> String {
@@ -53,7 +92,7 @@ pub fn 證據路徑現值() -> String {
             return 路徑.clone();
         }
     }
-    設定值("", "evidence_path", "AI_EVIDENCE_PATH", "C:/善")
+    展開路徑(&設定值("", "evidence_path", "AI_EVIDENCE_PATH", "C:/善"))
 }
 
 /// GUI 顯示用：一律換成 Windows 寫法（/mnt/c/善 → C:/善），
@@ -107,10 +146,28 @@ pub fn 環境狀態() -> (bool, bool) {
     環境鎖().lock().map(|g| *g).unwrap_or((false, true))
 }
 
+/// config.json 的位置：優先取執行檔旁的那份（發行包就是 exe + config.json 放一起），
+/// 找不到才回退到當前工作目錄（開發時 cargo run／cargo test 走這條）。
+/// 只認 CWD 的話，使用者從捷徑或別的目錄啟動就會讀不到自己的設定。
+pub fn 設定檔位置() -> &'static str {
+    static 位置: OnceLock<String> = OnceLock::new();
+    位置.get_or_init(|| {
+        if let Ok(執行檔) = std::env::current_exe() {
+            if let Some(目錄) = 執行檔.parent() {
+                let 候選 = 目錄.join("config.json");
+                if 候選.is_file() {
+                    return 候選.to_string_lossy().to_string();
+                }
+            }
+        }
+        "config.json".to_string()
+    })
+}
+
 /// 執行期設定單一鍵值並寫回 config.json（供 GUI 切換通用供應商等使用）。
 /// 節點為空字串代表寫在頂層。
 pub fn 設值(節點: &str, 鍵: &str, 值: &str) {
-    if let Ok(文字) = std::fs::read_to_string("config.json") {
+    if let Ok(文字) = std::fs::read_to_string(設定檔位置()) {
         if let Ok(mut 設定) = serde_json::from_str::<Value>(&文字) {
             let 目標 = if 節點.is_empty() {
                 Some(&mut 設定)
@@ -119,7 +176,7 @@ pub fn 設值(節點: &str, 鍵: &str, 值: &str) {
             };
             if let Some(物件) = 目標.and_then(Value::as_object_mut) {
                 物件.insert(鍵.to_string(), json!(值));
-                let _ = std::fs::write("config.json", serde_json::to_string_pretty(&設定).unwrap_or_default());
+                let _ = std::fs::write(設定檔位置(), serde_json::to_string_pretty(&物件).unwrap_or_default());
             }
         }
     }
@@ -130,7 +187,7 @@ pub fn 設環境(用wsl: bool, 用podman: bool) {
     if let Ok(mut g) = 環境鎖().lock() {
         *g = (用wsl, 用podman);
     }
-    if let Ok(文字) = std::fs::read_to_string("config.json") {
+    if let Ok(文字) = std::fs::read_to_string(設定檔位置()) {
         if let Ok(mut 設定) = serde_json::from_str::<Value>(&文字) {
             if let Some(c) = 設定.as_object_mut() {
                 let container = c.entry("container").or_insert_with(|| json!({}));
@@ -139,7 +196,7 @@ pub fn 設環境(用wsl: bool, 用podman: bool) {
                     co.insert("use_podman".into(), json!(用podman));
                 }
             }
-            let _ = std::fs::write("config.json", serde_json::to_string_pretty(&設定).unwrap_or_default());
+            let _ = std::fs::write(設定檔位置(), serde_json::to_string_pretty(&設定).unwrap_or_default());
         }
     }
 }
@@ -147,7 +204,7 @@ pub fn 設環境(用wsl: bool, 用podman: bool) {
 fn 全域設定() -> &'static Value {
     static 設定: OnceLock<Value> = OnceLock::new();
     設定.get_or_init(|| {
-        std::fs::read_to_string("config.json")
+        std::fs::read_to_string(設定檔位置())
             .ok()
             .and_then(|文字| serde_json::from_str(&文字).ok())
             .unwrap_or(json!({}))
@@ -380,6 +437,16 @@ pub async fn 重探工具能力(用戶: &Client, 適配器: &mut dyn 後端適�
 }
 
 /// 關掉工具時，把請求裡所有工具痕跡清乾淨。
+/// content 是否為空（null／空字串／空陣列）。多模態陣列有內容時不算空。
+fn 內容為空(訊息: &Value) -> bool {
+    match 訊息.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        _ => false,
+    }
+}
+
 /// 移除 tools 欄位與role=tool 的歷史訊息，以及殘留的 tool_calls / tool_call_id / tool_name。
 /// 沒有任何東西需要移除時，交回原始位元組（不重新序列化）。
 fn 濾為純文字請求(體: Vec<u8>) -> 結局<Vec<u8>> {
@@ -402,6 +469,13 @@ fn 濾為純文字請求(體: Vec<u8>) -> 結局<Vec<u8>> {
                         已變動 = true;
                     }
                 }
+            }
+            // tool_calls 被清掉後，assistant 可能只剩 content: null。
+            // OpenAI 相容 API 會直接回 400：content is required unless the message has tool_calls。
+            // 這種「只呼叫工具、沒有說話」的回合，移除 tool_calls 後就沒有意義了，整則丟掉。
+            if 訊息.get("role").and_then(Value::as_str) == Some("assistant") && 內容為空(&訊息) {
+                已變動 = true;
+                continue;
             }
             訊息組.push(訊息);
         }
@@ -792,12 +866,32 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 ///   2. 後端專屬：DeepSeek 另有服務端工具（deepseek_web_search / deepseek_read_url），
 ///      由雲端自行搜尋並拼接；OpenAI 相容後端不特別加。
 pub fn 建立工具清單(種類: 後端種類) -> Vec<Value> {
+    // 描述要反映「當下」的執行環境與逾時值，否則模型會誤以為一定有容器隔離、
+    // 或以為裝好的套件下次還在。這些都是實際踩過的坑。
+    let (用wsl, 用podman) = 環境狀態();
+    let 熔斷秒數 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30");
+    let (環境, 是否容器) = match (用wsl, 用podman) {
+        (true, true) => ("WSL + Podman 容器", true),
+        (false, true) => ("Windows 本機的 Podman 容器", true),
+        (true, false) => ("WSL 內直接執行，沒有容器隔離", false),
+        (false, false) => ("Windows 本機的 Git Bash，沒有容器隔離", false),
+    };
+    let 狀態說明 = if 是否容器 {
+        "每次呼叫都是全新容器，只有 /app 的內容會保留；安裝的套件、/tmp 的檔案在下次呼叫就消失，要留的成果請寫進 /app。"
+    } else {
+        "沒有容器，指令直接在使用者電腦上執行，檔案與套件安裝都會實際留在主機上，請避免污染系統。"
+    };
+    let bash描述 = format!(
+        "執行 Shell 指令。目前環境：{環境}。工作目錄是 /app（等於使用者指定的資料夾），請直接在 /app 下操作，\
+         不要再建立以工作目錄名稱命名的子資料夾。單次執行上限 {熔斷秒數} 秒，逾時會強制終止，長時間工作請拆成多次。\
+         {狀態說明}可用於編譯、執行測試、查看目錄結構；環境可連外網。"
+    );
     let mut 工具集 = vec![
         json!({
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "在隔離的 Linux 沙箱容器中執行任意 Shell 指令。重要：容器內的 /app 就是使用者指定的工作目錄，兩者是同一個地方，請直接在 /app 下操作，絕對不要再建立以工作目錄名稱命名的子資料夾。可用於編譯、執行測試、查看目錄結構或安裝套件。",
+                "description": bash描述,
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -860,6 +954,23 @@ pub fn 建立工具清單(種類: 後端種類) -> Vec<Value> {
                         "max_results": { "type": "integer", "description": "筆數（1~10，預設 5）" }
                     },
                     "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "抓取指定網頁或呼叫 HTTP API（GET／POST），回傳去除 HTML 標籤後的純文字或原始 JSON。適合讀取線上題目、技術文件、公開 API。若頁面必須登入或大量依賴 JavaScript 才有內容，可能抓不到，此時改用 bash 執行其他方式。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "完整網址，須以 http:// 或 https:// 開頭" },
+                        "method": { "type": "string", "description": "GET 或 POST，預設 GET" },
+                        "body": { "type": "string", "description": "POST 的請求內容（JSON 字串或表單字串）" },
+                        "content_type": { "type": "string", "description": "POST 的 Content-Type，預設 application/json" }
+                    },
+                    "required": ["url"]
                 }
             }
         }),
@@ -1045,7 +1156,7 @@ impl 後端適配器 for 通用後端 {
 /// }
 pub fn 建立通用後端(供應商: &str) -> 結局<Box<dyn 後端適配器>> {
     // 重讀 config.json，確保 GUI 剛新增／切換的供應商立即可用
-    let 最新: Value = std::fs::read_to_string("config.json")
+    let 最新: Value = std::fs::read_to_string(設定檔位置())
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| 全域設定().clone());
@@ -1076,7 +1187,7 @@ pub fn 建立通用後端(供應商: &str) -> 結局<Box<dyn 後端適配器>> {
 /// 列出 config 中所有已設定的通用供應商名稱（供 CLI／GUI 選單用）
 /// 供應商下拉用：(鍵, 顯示名)。顯示名取自 providers.<鍵>.name，缺省則用鍵本身
 pub fn 通用供應商選項() -> Vec<(String, String)> {
-    let 最新: Value = std::fs::read_to_string("config.json")
+    let 最新: Value = std::fs::read_to_string(設定檔位置())
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| 全域設定().clone());
@@ -1101,7 +1212,7 @@ pub fn 通用供應商選項() -> Vec<(String, String)> {
 }
 
 pub fn 通用供應商清單() -> Vec<String> {
-    std::fs::read_to_string("config.json").ok()
+    std::fs::read_to_string(設定檔位置()).ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .unwrap_or_else(|| 全域設定().clone())
         .pointer("/providers")
@@ -1183,7 +1294,7 @@ pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>>
         }
         後端種類::通用 => {
             // 通用後端可能剛被 GUI 切換過，直接重讀 config.json 避免 OnceLock 快取舊值
-            let 供應商 = std::fs::read_to_string("config.json").ok().unwrap_or_else(|| {
+            let 供應商 = std::fs::read_to_string(設定檔位置()).ok().unwrap_or_else(|| {
             env::var("GENERIC_PROVIDER").ok()
                     .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                     .and_then(|v| v.get("generic_provider").and_then(Value::as_str).map(str::to_string))
@@ -1201,8 +1312,298 @@ pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>>
 /// 回傳格式化後的文字，方便直接塞進 role=tool 訊息。
 /// 統一的工具執行入口：GUI 與 CLI 共用。
 /// name 是工具名稱，arguments 是模型給的 JSON 字串。
+/// 移除 HTML 註解。註解常夾帶大段說明文字，不先去掉會被誤當成內文。
+fn 去除註解(html: &str) -> String {
+    let mut 出 = String::with_capacity(html.len());
+    let mut 剩 = html;
+    while let Some(起) = 剩.find("<!--") {
+        出.push_str(&剩[..起]);
+        match 剩[起..].find("-->") {
+            Some(相對) => 剩 = &剩[起 + 相對 + 3..],
+            None => {
+                剩 = "";
+                break;
+            }
+        }
+    }
+    出.push_str(剩);
+    出
+}
+
+/// 把 HTML 粗轉為純文字：丟掉註解、script/style、標籤與多餘空白，只留可讀內容。
+/// 目的不是完整解析，而是讓模型用少量 token 看懂頁面。
+fn html轉文字(html: &str) -> String {
+    let 無註解 = 去除註解(html);
+    let 無腳本 = 移除區塊(&無註解, "<script", "</script>");
+    let 無樣式 = 移除區塊(&無腳本, "<style", "</style>");
+    let html = 無樣式.as_str();
+
+    let mut 粗 = String::with_capacity(html.len() / 2);
+    let mut 在標籤 = false;
+    let mut 名 = String::new();
+    for c in html.chars() {
+        match c {
+            '<' => {
+                在標籤 = true;
+                名.clear();
+            }
+            '>' => {
+                在標籤 = false;
+                let 標籤 = 名
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    標籤.as_str(),
+                    "p" | "div" | "br" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "section" | "article"
+                ) {
+                    粗.push('\n');
+                } else {
+                    粗.push(' ');
+                }
+            }
+            _ => {
+                if 在標籤 {
+                    名.push(c);
+                } else {
+                    粗.push(c);
+                }
+            }
+        }
+    }
+
+    let 解實體 = 粗
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&mdash;", "—")
+        .replace("&hellip;", "…");
+
+    // 收斂空白：一整段空白只要含換行就壓成一個換行，否則壓成一個空格；
+    // 開頭的空白直接丟掉（骨架屏常留下一堆空區塊，會把真正的內容推到很後面）。
+    let mut 結果 = String::with_capacity(解實體.len());
+    let mut 待決 = String::new();
+    for c in 解實體.chars() {
+        if c.is_whitespace() {
+            待決.push(c);
+            continue;
+        }
+        if !結果.is_empty() {
+            if 待決.contains('\n') {
+                結果.push('\n');
+            } else if !待決.is_empty() {
+                結果.push(' ');
+            }
+        }
+        待決.clear();
+        結果.push(c);
+    }
+    結果.trim().to_string()
+}
+
+/// 移除成對的區塊（script／style）。用 ASCII 小寫副本找位置，
+/// 因為 to_ascii_lowercase 不改變位元組長度，索引可直接對應原文。
+fn 移除區塊(html: &str, 開頭: &str, 結尾: &str) -> String {
+    let 小寫 = html.to_ascii_lowercase();
+    let mut 出 = String::with_capacity(html.len());
+    let mut 位置 = 0usize;
+    while let Some(相對) = 小寫[位置..].find(開頭) {
+        let 起 = 位置 + 相對;
+        出.push_str(&html[位置..起]);
+        match 小寫[起..].find(結尾) {
+            Some(結尾相對) => 位置 = 起 + 結尾相對 + 結尾.len(),
+            None => {
+                位置 = html.len();
+                break;
+            }
+        }
+    }
+    出.push_str(&html[位置..]);
+    出
+}
+
+/// 抓取網頁／呼叫 API。限制只在 http(s)、單次上限約 1.5 MB、輸出截斷 6000 字，
+/// 避免模型一次吃進整份網頁把上下文撐爆。
+async fn 抓取網頁(
+    用戶: &Client,
+    網址: &str,
+    方法: &str,
+    body: Option<&str>,
+    類型: &str,
+) -> Result<String, String> {
+    if !(網址.starts_with("http://") || 網址.starts_with("https://")) {
+        return Err("只支援 http:// 或 https:// 開頭的網址".to_string());
+    }
+    let mut 請求 = if 方法 == "POST" {
+        用戶.post(網址)
+    } else {
+        用戶.get(網址)
+    };
+    請求 = 請求
+        .header("user-agent", "Mozilla/5.0 (compatible; coding_tools/1.2)")
+        .timeout(Duration::from_secs(20));
+    if 方法 == "POST" {
+        if let Some(體) = body {
+            請求 = 請求.header("content-type", 類型).body(體.to_string());
+        }
+    }
+
+    let 回應 = 請求.send().await.map_err(|e| format!("連線失敗：{}", e))?;
+    let 狀態 = 回應.status();
+    let 型別 = 回應
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let 位元 = 回應
+        .bytes()
+        .await
+        .map_err(|e| format!("讀取內容失敗：{}", e))?;
+    let 上限 = 位元.len().min(1_500_000);
+    let 原文 = String::from_utf8_lossy(&位元[..上限]).to_string();
+
+    let 開頭 = 原文.trim_start();
+    let 內文 = if 型別.contains("json") || 開頭.starts_with('{') || 開頭.starts_with('[') {
+        原文
+    } else if 型別.contains("html") || 原文.contains("<html") {
+        html轉文字(&原文)
+    } else {
+        原文
+    };
+
+    let 總長 = 內文.chars().count();
+    let 截斷 = if 總長 > 6000 {
+        let 前: String = 內文.chars().take(6000).collect();
+        format!("{}\n\n[…已截斷，共 {} 字元]", 前, 總長)
+    } else {
+        內文
+    };
+    Ok(format!(
+        "HTTP {} · {}\n{}",
+        狀態.as_u16(),
+        if 型別.is_empty() { "未知型別" } else { &型別 },
+        截斷
+    ))
+}
+
+/// 環境自我診斷：把「目前模式、各路徑寫法、實際會執行的指令、/app 內容」一次印出來。
+/// 換電腦或換模式出問題時，先跑這個就能看出是哪一段斷掉。
+pub async fn 診斷報告() -> String {
+    let (用wsl, 用podman) = 環境狀態();
+    let 模式 = match (用wsl, 用podman) {
+        (true, true) => "WSL + Podman 容器",
+        (false, true) => "Windows + Podman 容器",
+        (true, false) => "WSL 內直接執行（無容器）",
+        (false, false) => "Windows 本機 Git Bash（無容器）",
+    };
+    let 原始 = 證據路徑現值();
+    let 覆寫 = 證據覆寫
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "（無，讀 config.json／環境變數）".to_string());
+    let win = 轉為windows路徑(&原始);
+    let wsl = 轉為wsl路徑(&原始);
+    let gitbash = 轉為gitbash路徑(&原始);
+    let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+    let 熔斷 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30");
+
+    let mut 報 = String::new();
+    報.push_str(&format!("模式：{}\n", 模式));
+    報.push_str(&format!("工作目錄原始值：{}\n", 原始));
+    報.push_str(&format!("執行期覆寫：{}\n", 覆寫));
+    報.push_str(&format!("Windows 寫法：{}（本機存在：{}）\n", win, std::path::Path::new(&win).is_dir()));
+    報.push_str(&format!("WSL 寫法：{}\n", wsl));
+    報.push_str(&format!("Git Bash 寫法：{}\n", gitbash));
+    報.push_str(&format!("容器內掛載點：/app　逾時：{} 秒　WSL 發行版：{}\n", 熔斷, distro));
+    報.push_str(&format!(
+        "podman 路徑：{}\n",
+        match 找podman() {
+            Some(路) => 路.to_string(),
+            None => "找不到（Windows 模式無法使用容器）".to_string(),
+        }
+    ));
+    報.push_str(&format!(
+        "Git Bash 偵測：{}\n",
+        match 找bash() {
+            Some(路) => format!("找到（{}）", 路),
+            None => "找不到（Windows 無 Podman 模式會無法執行）".to_string(),
+        }
+    ));
+    報.push_str("\n--- 實際執行 pwd 與 ls /app ---\n");
+    let 結果 = 容器執事(
+        證據路徑現值().as_str(),
+        "docker.io/library/python:3.12-slim",
+        "pwd; echo '--- /app 內容 ---'; ls -la /app 2>&1 | head -20",
+        true,
+    )
+    .await;
+    報.push_str(結果.trim());
+    報
+}
+
+/// 工作目錄不存在時回傳統一訊息。原生檔案 API 與容器兩條路都會用到。
+fn 工作目錄錯誤(證據路徑: &str) -> Option<String> {
+    if 證據路徑.trim().is_empty() {
+        return None;
+    }
+    let 本機 = 轉為windows路徑(證據路徑);
+    if std::path::Path::new(&本機).is_dir() {
+        return None;
+    }
+    // 發行包的預設目錄在使用者機器上通常還不存在，直接建出來，
+    // 讓解壓後第一次執行就能用；建不出來（磁碟不存在／無權限）才報錯。
+    if std::fs::create_dir_all(&本機).is_ok() && std::path::Path::new(&本機).is_dir() {
+        return None;
+    }
+    Some(format!(
+        "[錯誤] 工作目錄不存在：{}\n\
+         請用工具列的「工作目錄」按鈕選擇既有資料夾，或先建立它再重試。",
+        本機
+    ))
+}
+
+/// 無容器模式（WSL 無 Podman／Windows Git Bash）直接用 Rust 檔案 API，
+/// 不經過 shell：沒有引號、編碼、路徑翻譯問題，也不依賴 Git Bash 是否安裝。
+fn 直接讀檔(根: &str, 相對: &str) -> String {
+    let 目標 = std::path::Path::new(根).join(相對);
+    match std::fs::read(&目標) {
+        Ok(位元) => String::from_utf8_lossy(&位元).to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            format!("[read_file] 檔案不存在: {}", 相對)
+        }
+        Err(e) => format!("[read_file] 讀取失敗（{}）：{}", e, 目標.display()),
+    }
+}
+
+fn 直接寫檔(根: &str, 相對: &str, 內容: &str) -> String {
+    let 目標 = std::path::Path::new(根).join(相對);
+    if let Some(父) = 目標.parent() {
+        if let Err(e) = std::fs::create_dir_all(父) {
+            return format!("[write_file] 建立目錄失敗（{}）：{}", e, 父.display());
+        }
+    }
+    match std::fs::write(&目標, 內容.as_bytes()) {
+        Ok(_) => format!("[write_file] 已寫入: {}", 相對),
+        Err(e) => format!("[write_file] 寫入失敗（{}）：{}", e, 目標.display()),
+    }
+}
+
 pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證據路徑: &str) -> String {
     let 參數: Value = serde_json::from_str(參數文字).unwrap_or(json!({}));
+    // read_file／write_file 在無容器模式走原生檔案 API，不經過 容器執事，
+    // 所以這裡也要先驗一次工作目錄。
+    if matches!(名稱, "read_file" | "write_file" | "bash") {
+        if let Some(錯誤) = 工作目錄錯誤(證據路徑) {
+            return 錯誤;
+        }
+    }
     match 名稱 {
         "bash" => {
             let 指令 = 參數["command"].as_str().unwrap_or("");
@@ -1231,6 +1632,9 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                 return 訊息.to_string();
             }
             let 路徑 = 淨化容器路徑(路徑, 證據路徑);
+            if !環境狀態().1 {
+                return 直接讀檔(&轉為windows路徑(證據路徑), &路徑);
+            }
             let 密文 = general_purpose::STANDARD.encode(&路徑);
             let 指令 = format!(
                 "p=$(echo '{}' | base64 -d); if [ -f \"/app/$p\" ]; then cat \"/app/$p\"; else echo '[read_file] 檔案不存在: '\"$p\"; fi",
@@ -1248,6 +1652,9 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                 return 訊息.to_string();
             }
             let 路徑 = 淨化容器路徑(路徑, 證據路徑);
+            if !環境狀態().1 {
+                return 直接寫檔(&轉為windows路徑(證據路徑), &路徑, 內容);
+            }
             let 路徑密文 = general_purpose::STANDARD.encode(&路徑);
             let 內容密文 = general_purpose::STANDARD.encode(內容);
             let 指令 = format!(
@@ -1255,6 +1662,19 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                 路徑密文, 內容密文
             );
             容器執事(證據路徑, "docker.io/library/python:3.12-slim", &指令, true).await
+        }
+        "fetch_url" => {
+            let 網址 = 參數["url"].as_str().unwrap_or("").trim();
+            if 網址.is_empty() {
+                return "[fetch_url] 未提供 url".to_string();
+            }
+            let 方法 = 參數["method"].as_str().unwrap_or("GET").to_uppercase();
+            let 內容 = 參數["body"].as_str();
+            let 類型 = 參數["content_type"].as_str().unwrap_or("application/json");
+            match 抓取網頁(用戶, 網址, &方法, 內容, 類型).await {
+                Ok(文) => 文,
+                Err(e) => format!("[fetch_url 失敗] {}", e),
+            }
         }
         "web_search" => {
             let 查詢 = 參數["query"].as_str().unwrap_or("");
@@ -1448,13 +1868,131 @@ fn 掛載後綴(可寫: bool) -> &'static str {
     if 可寫 { "" } else { ":ro" }
 }
 
+/// 找 podman 執行檔：優先使用 exe 旁邊的可攜版（podman\ 或同層），其次 PATH。
+/// 整合版 release 會把 podman.exe / gvproxy.exe / win-sshproxy.exe 放在 exe 旁，
+/// 使用者就不必另外安裝。
+fn 找podman() -> Option<&'static str> {
+    static 快取: OnceLock<Option<String>> = OnceLock::new();
+    快取
+        .get_or_init(|| {
+            if let Ok(執行檔) = std::env::current_exe() {
+                if let Some(目錄) = 執行檔.parent() {
+                    for 候選 in [目錄.join("podman").join("podman.exe"), 目錄.join("podman.exe")] {
+                        if 候選.is_file() {
+                            return Some(候選.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+            let 可用 = std::process::Command::new("podman")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            可用.then(|| "podman".to_string())
+        })
+        .as_deref()
+}
+
+/// podman machine 閒置後會自己停掉，導致每個工具呼叫都失敗。
+/// 第一次使用時檢查一次，沒跑就啟動（已啟動時幾乎不花時間）。
+async fn 確保podman執行中(程式: &str) {
+    static 已檢查: OnceLock<()> = OnceLock::new();
+    if 已檢查.get().is_some() {
+        return;
+    }
+    // 先看有沒有 machine；完全沒有就得先 init（會下載 VM 映像，第一次比較久）
+    let 清單 = tokio::process::Command::new(程式)
+        .args(["machine", "list", "--format", "{{.Name}}"])
+        .output()
+        .await;
+    let 有machine = 清單
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+
+    if !有machine {
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = "首次使用：建立 podman machine（需下載 VM，請稍候數分鐘）".to_string();
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(900),
+            tokio::process::Command::new(程式).args(["machine", "init"]).output(),
+        )
+        .await;
+    }
+
+    let 輸出 = tokio::process::Command::new(程式)
+        .args(["machine", "list", "--format", "{{.Running}}"])
+        .output()
+        .await;
+    let 執行中 = 輸出
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
+        .unwrap_or(false);
+    if !執行中 {
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = "啟動 podman machine 中…".to_string();
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(300),
+            tokio::process::Command::new(程式).args(["machine", "start"]).output(),
+        )
+        .await;
+    }
+    let _ = 已檢查.set(());
+}
+
+/// 依 podman 的錯誤文字給出可執行的提示。這幾種錯誤很常見，但原始訊息對使用者沒幫助。
+fn 容器錯誤提示(_用wsl: bool, 用podman: bool, 錯誤: &str) -> &'static str {
+    if !用podman {
+        return "";
+    }
+    if 錯誤.contains("Cannot connect to Podman") || 錯誤.contains("unable to connect to Podman socket") {
+        return "\n\n[提示] Windows 的 podman machine 沒有啟動。\n\
+                請開一個終端機執行：podman machine start\n\
+                （若你的 podman 只裝在 WSL 裡，請改用「WSL + Podman」模式）";
+    }
+    if 錯誤.contains("proxyconnect") || 錯誤.contains("pinging container registry") {
+        return "\n\n[提示] 映像拉取失敗。podman machine 是獨立 VM，127.0.0.1 的代理在 VM 內連不到；\n\
+                若本機已有該映像可忽略此訊息，否則請在 Podman Desktop 關閉代理，或改用 WSL 模式。";
+    }
+    ""
+}
+
 async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, 可寫: bool) -> String {
     let (用wsl, 用podman) = 環境狀態();
+    // 先確認工作目錄真的存在。否則 podman／wsl 只會丟一句模糊的
+    // "No such file or directory"，看不出是路徑設錯還是環境壞掉。
+    if let Some(錯誤) = 工作目錄錯誤(證據路徑) {
+        容器失敗次數.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = "啟動失敗（工作目錄不存在）".to_string();
+        }
+        return 錯誤;
+    }
     let 後綴 = 掛載後綴(可寫);
     let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
-    // 把整個指令用 base64 包起來，避免 wsl.exe 轉發時吃掉 $() 等特殊字元
-    let 指令密文 = general_purpose::STANDARD.encode(容器內指令.as_bytes());
-    let 安全指令 = format!("echo '{}' | base64 -d | bash", 指令密文);
+    // Windows + Podman 模式：優先用 exe 旁的可攜版，並確認 machine 在執行中
+    let podman程式 = if !用wsl && 用podman { 找podman() } else { None };
+    if let Some(程式) = podman程式 {
+        確保podman執行中(程式).await;
+    }
+    // 腳本一律走 stdin（bash -s），不再當命令列參數傳：
+    // Windows 命令列上限 32767 字元，寫大檔案時內容塞進去會被截斷，
+    // 症狀就是 bash 收到殘缺腳本、報 "unexpected EOF while looking for matching '".
+    let (腳本, 起始目錄) = match (用wsl, 用podman) {
+        // 容器模式：/app 已掛載，直接用原腳本
+        (true, true) | (false, true) => (容器內指令.to_string(), None),
+        // WSL 無容器：wsl.exe 的 current_dir 不會作用到 WSL 內部，故用 cd
+        (true, false) => {
+            let 根 = 轉為wsl路徑(證據路徑);
+            (format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根)), None)
+        }
+        // Windows 無容器：Git Bash 吃 Windows 路徑，直接設定工作目錄最穩
+        (false, false) => {
+            let 根 = 轉為gitbash路徑(證據路徑);
+            (取代掛載點(容器內指令, &根), Some(轉為windows路徑(證據路徑)))
+        }
+    };
 
     // 學校環境（Windows、無 Podman）靠 Git Bash 執行；找不到就直接說明，不要送出必定失敗的 cmd
     let git_bash = if !用wsl && !用podman { 找bash() } else { None };
@@ -1483,12 +2021,12 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
                 let 掛載 = format!("{}:/app{}", 轉為wsl路徑(證據路徑), 後綴);
                 let mut 參數: Vec<String> = vec![
                     "-d".into(), distro.clone(), "--".into(),
-                    "podman".into(), "run".into(), "--rm".into(),
+                    "podman".into(), "run".into(), "--rm".into(), "-i".into(),
                 ];
                 參數.extend(限制);
                 參數.extend(vec![
                     "-v".into(), 掛載, "-w".into(), "/app".into(),
-                    映像.into(), "bash".into(), "-c".into(), 安全指令.clone(),
+                    映像.into(), "bash".into(), "-s".into(),
                 ]);
                 ("wsl.exe".to_string(), 參數, "WSL + Podman 沙箱")
             }
@@ -1496,45 +2034,36 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
             (false, true) => {
                 // Podman 以 ':' 切分掛載來源與目標，磁碟符的冒號必須靠正斜線路徑才不會被誤判
                 let 來源 = 轉為windows路徑(證據路徑);
+                let 執行程式 = podman程式.unwrap_or("podman").to_string();
                 let 掛載 = format!("{}:/app{}", 來源, 後綴);
-                let mut 參數: Vec<String> = vec!["run".into(), "--rm".into()];
+                let mut 參數: Vec<String> = vec!["run".into(), "--rm".into(), "-i".into()];
                 參數.extend(限制);
                 參數.extend(vec![
                     "-v".into(), 掛載, "-w".into(), "/app".into(),
-                    映像.into(), "bash".into(), "-c".into(), 安全指令.clone(),
+                    映像.into(), "bash".into(), "-s".into(),
                 ]);
-                ("podman".to_string(), 參數, "Windows + Podman 沙箱")
+                (執行程式, 參數, "Windows + Podman 沙箱")
             }
             // ③ WSL + 無 Podman（在 WSL shell 直接執行，無容器隔離）
-            (true, false) => {
-                // 沒有容器就沒有 /app，改用工作目錄的真實 WSL 路徑
-                let 根 = 轉為wsl路徑(證據路徑);
-                let 內層 = format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根));
-                let 密文 = general_purpose::STANDARD.encode(內層.as_bytes());
-                let 指令 = format!("echo '{}' | base64 -d | bash", 密文);
-                (
-                    "wsl.exe".to_string(),
-                    vec!["-d".into(), distro.clone(), "--".into(), "bash".into(), "-c".into(), 指令],
-                    "WSL 本機（無沙箱）",
-                )
-            }
+            (true, false) => (
+                "wsl.exe".to_string(),
+                vec!["-d".into(), distro.clone(), "--".into(), "bash".into(), "-s".into()],
+                "WSL 本機（無沙箱）",
+            ),
             // ④ Windows + 無 Podman（學校環境：以 Git Bash 在 Windows 本機直接執行）
-            (false, false) => {
-                let 根 = 轉為gitbash路徑(證據路徑);
-                let 完整 = format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根));
-                (
-                    git_bash.unwrap_or("bash").to_string(),
-                    vec!["-c".into(), 完整],
-                    "Windows 本機（Git Bash，無沙箱）",
-                )
-            }
+            (false, false) => (
+                git_bash.unwrap_or("bash").to_string(),
+                vec!["-s".into()],
+                "Windows 本機（Git Bash，無沙箱）",
+            ),
         }
     };
 
     let 熔斷秒數: u64 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30")
         .parse().unwrap_or(30);
     容器執行次數.fetch_add(1, Ordering::Relaxed);
-    let mut 退讓 = false;
+    // 已經確定這個環境不支援 cgroup 時，就別再帶限制去撞一次失敗的啟動
+    let mut 退讓 = !CGROUP可用.load(Ordering::Relaxed);
     loop {
         let (程式, 參數, 模式名) = 組參數(!退讓);
         if let Ok(mut 最近) = 最近容器狀態.lock() {
@@ -1544,7 +2073,25 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
                 format!("執行中（{}）", 模式名)
             };
         }
-        let 執行 = tokio::process::Command::new(&程式).args(&參數).output();
+        let mut 命令 = tokio::process::Command::new(&程式);
+        命令
+            .args(&參數)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(目錄) = 起始目錄.as_ref() {
+            命令.current_dir(目錄);
+        }
+        let 腳本參照 = &腳本;
+        let 執行 = async move {
+            use tokio::io::AsyncWriteExt;
+            let mut 子 = 命令.spawn()?;
+            if let Some(mut 進) = 子.stdin.take() {
+                let _ = 進.write_all(腳本參照.as_bytes()).await;
+                let _ = 進.shutdown().await;
+            }
+            子.wait_with_output().await
+        };
         match tokio::time::timeout(std::time::Duration::from_secs(熔斷秒數), 執行).await {
             Ok(Ok(輸出)) => {
                 let 標準輸出 = String::from_utf8_lossy(&輸出.stdout);
@@ -1554,6 +2101,8 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
                 // 移除限制再試一次，總比整個沙箱不能用好。
                 if 狀態碼 != 0 && !退讓 && 標準錯誤.contains("cgroup") {
                     退讓 = true;
+                    // 記下來：同一台機器後續的容器呼叫直接跳過限制，省掉一次白跑
+                    CGROUP可用.store(false, Ordering::Relaxed);
                     continue;
                 }
                 if 狀態碼 == 0 {
@@ -1573,8 +2122,11 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
                         *最近 = format!("已結束（{}，執行失敗）", 模式名);
                     }
                     break format!(
-                        "執行失敗 (狀態碼 {}):\n標準輸出:\n{}\n標準錯誤:\n{}",
-                        狀態碼, 標準輸出, 標準錯誤
+                        "執行失敗 (狀態碼 {}):\n標準輸出:\n{}\n標準錯誤:\n{}{}",
+                        狀態碼,
+                        標準輸出,
+                        標準錯誤,
+                        容器錯誤提示(用wsl, 用podman, &標準錯誤)
                     );
                 }
             }
@@ -1729,6 +2281,21 @@ mod 測試 {
     use crate::Message;
     use std::borrow::Cow;
 
+    #[test]
+    fn 工作目錄可展開環境變數與波浪號() {
+        // 發行包預設值靠這個才能跨機器使用
+        let 家 = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        if !家.is_empty() {
+            let 家斜線 = 家.replace('\\', "/");
+            assert_eq!(展開路徑("%USERPROFILE%/work"), format!("{}/work", 家斜線));
+            assert_eq!(展開路徑("~/work"), format!("{}/work", 家斜線));
+        }
+        // 反斜線一律轉正斜線，路徑比對才不會因為分隔符不同而失準
+        assert_eq!(展開路徑("C:\\temp\\工作"), "C:/temp/工作");
+        // 認不得的變數保持原樣，不要吞掉使用者的輸入
+        assert_eq!(展開路徑("%不存在的變數%/x"), "%不存在的變數%/x");
+    }
+
     fn 建原生適配器() -> Ollama {
         Ollama {
             主機: "http://localhost:11434".to_string(),
@@ -1804,9 +2371,14 @@ mod 測試 {
         let 結果 = 濾為純文字請求(體).unwrap();
         let v: Value = serde_json::from_slice(&結果).unwrap();
         assert!(v.get("tools").is_none());
-        assert_eq!(v["messages"].as_array().unwrap().len(), 3); // tool 訊息被移除
-        assert!(v["messages"][1].get("tool_calls").is_none());
-        assert_eq!(v["messages"][2]["content"], "然後呢");
+        // tool 訊息與「只有 tool_calls、沒有內文」的 assistant 訊息都應被移除
+        assert_eq!(v["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(v["messages"][0]["content"], "跑個程式");
+        assert_eq!(v["messages"][1]["content"], "然後呢");
+        // 不得留下 content 為 null 又沒有 tool_calls 的訊息，否則供應商回 400
+        for 訊息 in v["messages"].as_array().unwrap() {
+            assert!(!內容為空(訊息), "不應留下空內容訊息：{}", 訊息);
+        }
     }
 
     #[test]
@@ -1925,19 +2497,19 @@ mod 測試 {
         assert_eq!(後端種類::解析("coarena"), Some(後端種類::Coarena));
         assert!(後端種類::選單().contains("deepseek"));
 
-        // 所有後端都有四個工具：bash / read_file / write_file / web_search
+        // 所有後端都有五個工具：bash / read_file / write_file / web_search / fetch_url
         for 種類 in [後端種類::OpenRouter, 後端種類::Ollama, 後端種類::LMStudio, 後端種類::DeepSeek, 後端種類::Coarena] {
             let 工具 = 建立工具清單(種類);
-            let 名稱: Vec<&str> = 工具[..4].iter().map(|t| t["function"]["name"].as_str().unwrap_or("")).collect();
-            assert_eq!(名稱, vec!["bash", "read_file", "write_file", "web_search"]);
+            let 名稱: Vec<&str> = 工具[..5].iter().map(|t| t["function"]["name"].as_str().unwrap_or("")).collect();
+            assert_eq!(名稱, vec!["bash", "read_file", "write_file", "web_search", "fetch_url"]);
         }
         // DeepSeek 另有兩個服務端工具並存
         let ds工具 = 建立工具清單(後端種類::DeepSeek);
-        assert_eq!(ds工具.len(), 6);
+        assert_eq!(ds工具.len(), 7);
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_web_search"));
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_read_url"));
-        // 其他後端只有四個工具
-        assert_eq!(建立工具清單(後端種類::OpenRouter).len(), 4);
+        // 其他後端只有五個工具
+        assert_eq!(建立工具清單(後端種類::OpenRouter).len(), 5);
     }
 
     #[test]
@@ -1953,6 +2525,34 @@ mod 測試 {
     fn 掛載後綴依工具意圖判斷() {
         assert_eq!(掛載後綴(false), ":ro");  // read_file
         assert_eq!(掛載後綴(true), "");      // write_file / bash
+    }
+
+    #[test]
+    fn html轉純文字去掉腳本註解與空行() {
+        let html = r#"<html><head><title>T</title>
+        <!-- 這段註解不該出現在結果裡 -->
+        <style>.a { color: red }</style>
+        <script>if (a<b) { console.log("x>y") }</script></head>
+        <body><div></div><div></div><h1>標題</h1><p>第一段 &amp; 內容</p><p>第二段</p></body></html>"#;
+        let 文 = html轉文字(html);
+        assert!(!文.contains("console.log"), "腳本內容應被移除");
+        assert!(!文.contains("註解"), "HTML 註解應被移除");
+        assert!(!文.contains("color: red"), "樣式應被移除");
+        assert!(文.contains("標題"));
+        assert!(文.contains("第一段 & 內容"), "實體應被解碼");
+        assert!(文.contains("第二段"));
+        assert!(!文.starts_with('\n'), "開頭不應有空行");
+        assert!(!文.contains("\n\n"), "不應出現連續空行");
+    }
+
+    #[test]
+    fn bash描述反映當前環境與逾時() {
+        let 工具 = 建立工具清單(後端種類::Coarena);
+        let 描述 = 工具[0]["function"]["description"].as_str().unwrap_or("");
+        println!("目前 bash 描述：{}", 描述);
+        assert!(描述.contains("/app"));
+        assert!(描述.contains("秒"));
+        assert!(!描述.contains("隔離的 Linux 沙箱容器"), "舊的過時描述不應殘留");
     }
 
     #[test]
