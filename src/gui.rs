@@ -434,11 +434,13 @@ fn 建立利器(種類: 後端種類) -> Vec<Value> {
 fn 載入中文字型(ctx: &egui::Context) -> String {
     // 優先選單一 TTF（可變字重檔），TTC 字型集合往後放
     let 候選 = [
-        "C:/Windows/Fonts/kaiu.ttf",          // Windows 標楷體（僅約 5.1 MB，最輕量）
+        "C:/Windows/Fonts/mingliu.ttc",
+        "C:/Windows/Fonts/simkai.ttf",
+        "C:/Windows/Fonts/simsun.ttc",          
         "C:/Windows/Fonts/NotoSansTC-VF.ttf",
         "C:/Windows/Fonts/msjh.ttc",
         "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/mingliu.ttc",
+        
     ];
     for 路徑 in 候選 {
         let Ok(位元組) = std::fs::read(路徑) else {
@@ -447,7 +449,7 @@ fn 載入中文字型(ctx: &egui::Context) -> String {
         let mut 定義 = egui::FontDefinitions::default();
         定義.font_data.insert(
             "chinese".to_owned(),
-            Arc::new(egui::FontData::from_owned(位元組)),
+            Arc::new(egui::FontData::from_owned(位元組).tweak(egui::FontTweak { scale: 1.45, y_offset_factor: -0.08, ..Default::default() })),
         );
         if let Some(家族) = 定義.families.get_mut(&egui::FontFamily::Proportional) {
             家族.insert(0, "chinese".to_owned());
@@ -1393,7 +1395,7 @@ impl eframe::App for GuiApp {
             .default_size([520.0, 320.0])
             .resizable(true)
             .show(ui.ctx(), |ui| {
-                ui.label("在每則訊息前送給模型的指示。修改後按「套用」生效。");
+                ui.label("每則發送訊息給模型的指示。修改後按「套用」生效。");
                 ui.add_space(4.0);
                 ui.add_sized(
                     [480.0, 180.0],
@@ -1595,7 +1597,7 @@ impl eframe::App for GuiApp {
                     if ui.button("上層").clicked() {
                         self.瀏覽路徑 = 上層目錄(&self.瀏覽路徑);
                     }
-                    if ui.button("重新整理").clicked() {
+                    if ui.button("重整").clicked() {
                         self.已列路徑.clear();
                     }
                     ui.label(egui::RichText::new(&self.瀏覽路徑).strong());
@@ -1608,7 +1610,7 @@ impl eframe::App for GuiApp {
                             .desired_width(330.0)
                             .hint_text("例：D:/專案/資料"),
                     );
-                    let 前往 = ui.button("前往").clicked()
+                    let 前往 = ui.button("探囊").clicked()
                         || (編輯.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if 前往 {
                         let 正規 = 正規目錄(&self.路徑輸入);
@@ -1647,7 +1649,7 @@ impl eframe::App for GuiApp {
                     });
 
                 ui.separator();
-                ui.label(format!("容器內 /app  ⇄  本機 {}", self.瀏覽路徑));
+                ui.label(format!("容器內 /app  等同  本機 {}", self.瀏覽路徑));
                 ui.horizontal(|ui| {
                     if ui.button("選定此目錄").clicked() {
                         if std::path::Path::new(&self.瀏覽路徑).is_dir() {
@@ -2014,7 +2016,7 @@ impl eframe::App for GuiApp {
                             if ui.button("重設").clicked() {
                                 套用 = Some(訊息樣式::default());
                             }
-                            if ui.button("✕").clicked() {
+                            if ui.button("滾木").clicked() {
                                 關閉 = true;
                             }
                         });
