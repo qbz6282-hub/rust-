@@ -23,7 +23,7 @@ pub(crate) struct 對話請求<'q> {
     tools: Option<&'q [Value]>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug)]
 struct Message<'q> {
     #[serde(borrow)]
     role: Cow<'q, str>,
@@ -33,6 +33,47 @@ struct Message<'q> {
     tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
+    /// 圖片附件，每個元素是 `data:image/png;base64,...`。
+    /// 空的時候 content 仍序列化成純字串，文字訊息維持零拷貝；
+    /// 有圖時才改寫成 OpenAI 的多模態陣列。
+    #[serde(skip)]
+    圖片: Vec<String>,
+}
+
+/// 手寫 Serialize：只有「帶圖片」的訊息才需要陣列形式，
+/// 其餘路徑與原本的 derive 完全相同，不會拖慢或複製文字。
+impl serde::Serialize for Message<'_> {
+    fn serialize<S: serde::Serializer>(&self, 序列化器: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut 物件 = 序列化器.serialize_map(None)?;
+        物件.serialize_entry("role", &self.role)?;
+        if self.圖片.is_empty() {
+            if let Some(內容) = &self.content {
+                物件.serialize_entry("content", 內容)?;
+            }
+        } else {
+            let mut 片段: Vec<Value> = Vec::with_capacity(self.圖片.len() + 1);
+            if let Some(內容) = &self.content {
+                if !內容.trim().is_empty() {
+                    片段.push(serde_json::json!({ "type": "text", "text": 內容 }));
+                }
+            }
+            for 網址 in &self.圖片 {
+                片段.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": 網址 }
+                }));
+            }
+            物件.serialize_entry("content", &片段)?;
+        }
+        if let Some(呼叫) = &self.tool_calls {
+            物件.serialize_entry("tool_calls", 呼叫)?;
+        }
+        if let Some(編號) = &self.tool_call_id {
+            物件.serialize_entry("tool_call_id", 編號)?;
+        }
+        物件.end()
+    }
 }
 
 impl<'q> Message<'q> {
@@ -42,10 +83,24 @@ impl<'q> Message<'q> {
             content: Some(內容.into()),
             tool_calls: None,
             tool_call_id: None,
+            圖片: Vec::new(),
         }
     }
 
-    /// 拆成可存檔的純量欄位（供 sessions.json 持久化用）
+    /// 附圖的訊息：文字可為空，只要有圖就成立
+    fn 帶圖(角色: impl Into<Cow<'q, str>>, 內容: impl Into<Cow<'q, str>>, 圖片: Vec<String>) -> Self {
+        Self {
+            role: 角色.into(),
+            content: Some(內容.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            圖片,
+        }
+    }
+
+    /// 拆成可存檔的純量欄位（供 sessions.json 持久化用）。
+    /// 圖片刻意不存：一張截圖的 base64 就上 MB，存進去會讓 sessions.json 迅速爆掉；
+    /// 重新載入後圖片消失，但文字內容與對話脈絡都還在。
     pub(crate) fn 拆存檔(&self) -> (String, Option<String>, Option<serde_json::Value>, Option<String>) {
         (
             self.role.to_string(),
@@ -69,6 +124,7 @@ impl<'q> Message<'q> {
             content: content.map(Cow::Owned),
             tool_calls: tool_calls.and_then(|v| serde_json::from_value(v).ok()),
             tool_call_id,
+            圖片: Vec::new(),
         }
     }
 
@@ -80,6 +136,7 @@ impl<'q> Message<'q> {
             content: self.content.map(|c| Cow::Owned(c.into_owned())),
             tool_calls: self.tool_calls,
             tool_call_id: self.tool_call_id,
+            圖片: self.圖片,
         }
     }
 }
@@ -177,14 +234,16 @@ async fn 命令列模式() -> 結局<()> {
     let 用戶 = Client::new();
     let 證據路徑 = 證據路徑();
     let mut 上下文: Vec<Message<'static>> = Vec::new();
+    // 「圖 <路徑>」先存起來，下一則訊息一起送出
+    let mut 待送圖片: Vec<String> = Vec::new();
     let mut 適配器 = 建立適配器(讀取後端種類())?;
     // auto 模式會向後端查一次模型能力（Ollama 用 /api/show）
     adapter::預備工具能力(&用戶, &mut *適配器).await;
 
-    println!("?!善善!? === 多後端統一適配器 · 零拷貝滾木沙箱模型 === ?!善善!?");
+    println!("=== 馭笈 · 多後端統一適配器 · 零拷貝沙箱代理 ===");
     印出後端資訊(&*適配器);
     println!("(輸入 '跑路' 或 '滾木' 離開程式)");
-    println!("指令: '後端 <{}>' · '供應商 <名稱>'（切換通用供應商）· '模型 <名稱>' · '工具 on|off|auto|重探' · '搜索 <關鍵字>' · '清空' · '後端' 查看現況", 後端種類::選單());
+    println!("指令: '後端 <{}>' · '供應商 <名稱>'（切換通用供應商）· '模型 <名稱>' · '工具 on|off|auto|重探' · '搜索 <關鍵字>' · '診斷' · '清空' · '後端' 查看現況", 後端種類::選單());
 
     loop {
 
@@ -271,6 +330,31 @@ async fn 命令列模式() -> 結局<()> {
             println!("{}", adapter::診斷報告().await);
             continue;
         }
+        // 附圖：圖 <路徑>，下一次送出時一併帶上（GUI 用 Ctrl+V／拖放，這裡給命令列用）
+        if let Some(路徑) = 提示詞.strip_prefix("圖 ") {
+            let 路徑 = 路徑.trim();
+            match std::fs::read(路徑) {
+                Ok(位元) => match adapter::圖片資料網址(&位元) {
+                    Some(網址) => {
+                        待送圖片.push(網址);
+                        println!(
+                            "[系統] 已附加圖片 {}（待送 {} 張）",
+                            路徑,
+                            待送圖片.len()
+                        );
+                    }
+                    None => eprintln!("[錯誤] {} 不是支援的圖片格式（PNG／JPEG／GIF／WebP）", 路徑),
+                },
+                Err(e) => eprintln!("[錯誤] 讀取 {} 失敗：{}", 路徑, e),
+            }
+            continue;
+        }
+        if 提示詞 == "清除圖片" {
+            let 張數 = 待送圖片.len();
+            待送圖片.clear();
+            println!("[系統] 已清除 {} 張待送圖片", 張數);
+            continue;
+        }
         if let Some(查詢) = 提示詞.strip_prefix("搜索 ").or_else(|| 提示詞.strip_prefix("搜尋 ")) {
             if 查詢.trim().is_empty() {
                 eprintln!("用法：搜索 <關鍵字>");
@@ -305,7 +389,13 @@ async fn 命令列模式() -> 結局<()> {
             continue;
         }
 
-        上下文.push(Message::起會("user", 提示詞.to_string()));
+        if 待送圖片.is_empty() {
+            上下文.push(Message::起會("user", 提示詞.to_string()));
+        } else {
+            let 圖片 = std::mem::take(&mut 待送圖片);
+            println!("[系統] 隨訊息送出 {} 張圖片", 圖片.len());
+            上下文.push(Message::帶圖("user", 提示詞.to_string(), 圖片));
+        }
 
         // Agent 內部迴圈
 
@@ -358,6 +448,7 @@ async fn 命令列模式() -> 結局<()> {
                                     content: Some(Cow::Owned(執行結果)),
                                     tool_calls: None,
                                     tool_call_id: Some(工具.id.clone()),
+                                    圖片: Vec::new(),
                                 };
                                 上下文.push(工具回覆);
                             }

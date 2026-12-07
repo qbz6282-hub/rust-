@@ -721,6 +721,32 @@ impl 後端適配器 for Ollama {
         體["stream"] = json!(false);
         if let Some(訊息組) = 體.get_mut("messages").and_then(Value::as_array_mut) {
             for 訊息 in 訊息組.iter_mut() {
+                // 多模態：/api/chat 不吃 image_url 陣列，要拆成 content(字串) + images(純 base64)
+                if let Some(片段組) = 訊息.get("content").and_then(Value::as_array) {
+                    let mut 文字 = String::new();
+                    let mut 圖組: Vec<Value> = Vec::new();
+                    for 片段 in 片段組 {
+                        match 片段.get("type").and_then(Value::as_str) {
+                            Some("text") => 文字.push_str(
+                                片段.get("text").and_then(Value::as_str).unwrap_or(""),
+                            ),
+                            Some("image_url") => {
+                                if let Some(網址) =
+                                    片段.pointer("/image_url/url").and_then(Value::as_str)
+                                {
+                                    // data:image/png;base64,AAAA → AAAA
+                                    let 純 = 網址.split_once(',').map(|(_, b)| b).unwrap_or(網址);
+                                    圖組.push(Value::String(純.to_string()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    訊息["content"] = Value::String(文字);
+                    if !圖組.is_empty() {
+                        訊息["images"] = Value::Array(圖組);
+                    }
+                }
                 if 訊息.get("role").and_then(Value::as_str) == Some("tool") {
                     let 工具名 = 訊息
                         .get("tool_call_id")
@@ -1569,14 +1595,74 @@ fn 工作目錄錯誤(證據路徑: &str) -> Option<String> {
     ))
 }
 
+/// 把位元組解成文字。順序：BOM → UTF-8 → GB18030。
+/// Arduino IDE 在中文 Windows 上常把 .ino 存成 ANSI（GBK），
+/// 直接 from_utf8_lossy 只會得到一堆「�」，模型於是說「讀不到」。
+fn 解碼文字(位元: &[u8]) -> (String, &'static str) {
+    // UTF-8 BOM
+    if 位元.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(&位元[3..]).to_string(), "UTF-8 BOM");
+    }
+    // UTF-16 LE / BE BOM
+    if 位元.starts_with(&[0xFF, 0xFE]) {
+        let (文, _, _) = encoding_rs::UTF_16LE.decode(&位元[2..]);
+        return (文.into_owned(), "UTF-16LE");
+    }
+    if 位元.starts_with(&[0xFE, 0xFF]) {
+        let (文, _, _) = encoding_rs::UTF_16BE.decode(&位元[2..]);
+        return (文.into_owned(), "UTF-16BE");
+    }
+    // 純 ASCII／合法 UTF-8
+    if let Ok(文) = std::str::from_utf8(位元) {
+        return (文.to_string(), "UTF-8");
+    }
+    // 退而求其次：GB18030（GBK 的超集，涵蓋簡繁與常見 ANSI 中文）
+    let (文, _, 有錯) = encoding_rs::GB18030.decode(位元);
+    if !有錯 {
+        return (文.into_owned(), "GB18030");
+    }
+    (String::from_utf8_lossy(位元).to_string(), "未知（含無效位元組）")
+}
+
 /// 無容器模式（WSL 無 Podman／Windows Git Bash）直接用 Rust 檔案 API，
 /// 不經過 shell：沒有引號、編碼、路徑翻譯問題，也不依賴 Git Bash 是否安裝。
 fn 直接讀檔(根: &str, 相對: &str) -> String {
     let 目標 = std::path::Path::new(根).join(相對);
     match std::fs::read(&目標) {
-        Ok(位元) => String::from_utf8_lossy(&位元).to_string(),
+        Ok(位元) => {
+            let (文, 編碼) = 解碼文字(&位元);
+            if 編碼.starts_with("未知") {
+                format!(
+                    "[read_file] {}（{}）\n{}",
+                    相對, 編碼, 文
+                )
+            } else {
+                文
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            format!("[read_file] 檔案不存在: {}", 相對)
+            // 只說「不存在」對模型毫無幫助，順便把同目錄有哪些檔案告訴它
+            let 目錄 = std::path::Path::new(根).join(
+                std::path::Path::new(相對).parent().unwrap_or(std::path::Path::new("")),
+            );
+            let mut 清單: Vec<String> = std::fs::read_dir(&目錄)
+                .map(|讀| {
+                    讀.filter_map(|e| e.ok())
+                        .map(|e| {
+                            let 名 = e.file_name().to_string_lossy().to_string();
+                            if e.path().is_dir() { format!("{}/", 名) } else { 名 }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            清單.sort();
+            清單.truncate(30);
+            let 提示 = if 清單.is_empty() {
+                format!("（目錄 {} 不存在或為空）", 目錄.display())
+            } else {
+                format!("同目錄現有檔案：{}", 清單.join("、"))
+            };
+            format!("[read_file] 檔案不存在: {}\n{}", 相對, 提示)
         }
         Err(e) => format!("[read_file] 讀取失敗（{}）：{}", e, 目標.display()),
     }
@@ -1636,9 +1722,22 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                 return 直接讀檔(&轉為windows路徑(證據路徑), &路徑);
             }
             let 密文 = general_purpose::STANDARD.encode(&路徑);
+            // 容器內沒有 Rust 的編碼偵測，改用 iconv 判斷：UTF-8 通過就照印，
+            // 否則當成 GB18030（Arduino 在中文 Windows 的預設存檔編碼）。
+            // 找不到檔案時順便列出同目錄內容，模型才有辦法自己改對路徑。
             let 指令 = format!(
-                "p=$(echo '{}' | base64 -d); if [ -f \"/app/$p\" ]; then cat \"/app/$p\"; else echo '[read_file] 檔案不存在: '\"$p\"; fi",
-                密文
+                "p=$(echo '{密文}' | base64 -d)\n\
+                 if [ -f \"/app/$p\" ]; then\n\
+                 \x20 if iconv -f UTF-8 -t UTF-8 \"/app/$p\" >/dev/null 2>&1; then cat \"/app/$p\";\n\
+                 \x20 elif command -v iconv >/dev/null 2>&1; then printf '[read_file] 非 UTF-8，已用 GB18030 轉換\\n'; iconv -f GB18030 -t UTF-8 \"/app/$p\";\n\
+                 \x20 else cat \"/app/$p\"; fi\n\
+                 else\n\
+                 \x20 printf '[read_file] 檔案不存在: %s\\n' \"$p\"\n\
+                 \x20 d=$(dirname \"$p\")\n\
+                 \x20 printf '同目錄現有檔案：'\n\
+                 \x20 ls -1 \"/app/$d\" 2>/dev/null | head -30 | tr '\\n' '、'\n\
+                 \x20 printf '\\n'\n\
+                 fi"
             );
             容器執事(證據路徑, "docker.io/library/python:3.12-slim", &指令, false).await
         }
@@ -1739,6 +1838,17 @@ fn 淨化容器路徑(路徑: &str, 證據路徑: &str) -> String {
         p = p[2..].to_string();
     }
 
+    // 1.5 去掉 WSL 的 /mnt/c 前綴，讓 Windows 模式也能吃 WSL 寫法的絕對路徑
+    {
+        let 去斜 = p.trim_start_matches('/');
+        if let Some(餘) = 去斜.strip_prefix("mnt/") {
+            let 字元: Vec<char> = 餘.chars().collect();
+            if 字元.len() >= 2 && 字元[0].is_ascii_alphabetic() && 字元[1] == '/' {
+                p = 字元[2..].iter().collect();
+            }
+        }
+    }
+
     // 2. 去掉容器掛載點前綴：/app/善/x 或 app/善/x → 善/x
     let p2 = p.trim_start_matches('/');
     if p2 == "app" {
@@ -1749,7 +1859,30 @@ fn 淨化容器路徑(路徑: &str, 證據路徑: &str) -> String {
         p = p2.to_string();
     }
 
-    // 3. 去掉重複的工作目錄名：善/src → src
+    // 3. 若路徑其實是「工作目錄的絕對路徑」，把共同前綴整段吃掉。
+    //    模型很常直接複製絕對路徑，例如工作目錄是 C:/work/sk，
+    //    它卻給 C:/work/sk/Blink.ino；不處理就會被拼成 C:/work/sk/work/sk/Blink.ino。
+    let mut 根 = 證據路徑.replace('\\', "/");
+    if 根.len() >= 2 && 根.as_bytes()[1] == b':' {
+        根 = 根[2..].to_string();
+    }
+    let 根段: Vec<String> = 根
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let 目標段: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    if !根段.is_empty() && 目標段.len() >= 根段.len() {
+        let 全部相符 = 根段
+            .iter()
+            .zip(目標段.iter())
+            .all(|(期望, 實際)| 期望.eq_ignore_ascii_case(實際));
+        if 全部相符 {
+            return 目標段[根段.len()..].join("/");
+        }
+    }
+
+    // 4. 去掉重複的工作目錄名：善/src → src
     let 證據正規 = 證據路徑.replace('\\', "/");
     let 目錄名 = 證據正規.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if !目錄名.is_empty() {
@@ -1868,6 +2001,28 @@ fn 掛載後綴(可寫: bool) -> &'static str {
     if 可寫 { "" } else { ":ro" }
 }
 
+/// 把圖片位元組轉成 data URL（OpenAI 的 image_url 直接用這個格式）。
+/// 格式靠檔頭判斷，不看副檔名；不是支援的格式回 None。
+/// GUI 的貼圖／拖放與 CLI 的「圖」指令共用這一份。
+pub fn 圖片資料網址(位元: &[u8]) -> Option<String> {
+    let 格式 = if 位元.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "png"
+    } else if 位元.starts_with(&[0xFF, 0xD8]) {
+        "jpeg"
+    } else if 位元.starts_with(b"GIF8") {
+        "gif"
+    } else if 位元.len() > 12 && &位元[0..4] == b"RIFF" && &位元[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "data:image/{};base64,{}",
+        格式,
+        general_purpose::STANDARD.encode(位元)
+    ))
+}
+
 /// 找 podman 執行檔：優先使用 exe 旁邊的可攜版（podman\ 或同層），其次 PATH。
 /// 整合版 release 會把 podman.exe / gvproxy.exe / win-sshproxy.exe 放在 exe 旁，
 /// 使用者就不必另外安裝。
@@ -1945,6 +2100,15 @@ async fn 確保podman執行中(程式: &str) {
 fn 容器錯誤提示(_用wsl: bool, 用podman: bool, 錯誤: &str) -> &'static str {
     if !用podman {
         return "";
+    }
+    // 這個要排在「Cannot connect」前面：兩種症狀的 stderr 會同時出現，
+    // 但這一種重開 machine 才會好，不是單純沒啟動。
+    if 錯誤.contains("ssh: rejected: connect failed") || 錯誤.contains("open failed") {
+        return "\n\n[提示] podman machine 顯示「執行中」，但 VM 內的 podman 服務沒起來\n\
+                （多半是 systemd 使用者 session 掛掉）。依序試：\n\
+                1) podman machine stop　然後　podman machine start\n\
+                2) 還不行：wsl --shutdown，再 podman machine start\n\
+                若只是想馬上幹活，可先切到「WSL + Podman」模式。";
     }
     if 錯誤.contains("Cannot connect to Podman") || 錯誤.contains("unable to connect to Podman socket") {
         return "\n\n[提示] Windows 的 podman machine 沒有啟動。\n\
@@ -2469,12 +2633,14 @@ mod 測試 {
                 content: None,
                 tool_calls: None,
                 tool_call_id: None,
+                圖片: Vec::new(),
             },
             Message {
                 role: Cow::Borrowed("tool"),
                 content: Some(Cow::Borrowed("執行成功")),
                 tool_calls: None,
                 tool_call_id: Some("行沙箱代碼".to_string()),
+                圖片: Vec::new(),
             },
         ];
         let 請求 = 對話請求 {
@@ -2488,6 +2654,50 @@ mod 測試 {
         assert_eq!(v["stream"], false);
         assert_eq!(v["messages"][1]["tool_name"], "行沙箱代碼");
         assert!(v["messages"][1].get("tool_call_id").is_none());
+    }
+
+    #[test]
+    fn 帶圖訊息序列化成多模態陣列() {
+        let 圖片 = vec!["data:image/png;base64,AAA".to_string()];
+        let 訊息集 = vec![
+            Message::起會("user", "純文字訊息"),
+            Message::帶圖("user", "這張圖錯在哪", 圖片),
+        ];
+        let 請求 = 對話請求 {
+            model: Cow::Borrowed("m"),
+            messages: &訊息集,
+            tools: None,
+        };
+        let v: Value = serde_json::to_value(&請求).unwrap();
+        // 沒有圖的訊息必須還是字串，零拷貝路徑不能被改動
+        assert_eq!(v["messages"][0]["content"], "純文字訊息");
+        // 有圖的才變成陣列：先文字，後圖片
+        assert_eq!(v["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(v["messages"][1]["content"][0]["text"], "這張圖錯在哪");
+        assert_eq!(v["messages"][1]["content"][1]["type"], "image_url");
+        assert_eq!(
+            v["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAA"
+        );
+    }
+
+    #[test]
+    fn ollama原生把圖片拆成images欄位() {
+        let 訊息集 = vec![Message::帶圖(
+            "user",
+            "看圖",
+            vec!["data:image/jpeg;base64,ZZZ".to_string()],
+        )];
+        let 請求 = 對話請求 {
+            model: Cow::Borrowed("qwen2.5vl:7b"),
+            messages: &訊息集,
+            tools: None,
+        };
+        let 體 = 建原生適配器().編碼請求(&請求).unwrap();
+        let v: Value = serde_json::from_slice(&體).unwrap();
+        // content 必須回到字串，圖走 images 且去掉 data URL 前綴
+        assert_eq!(v["messages"][0]["content"], "看圖");
+        assert_eq!(v["messages"][0]["images"][0], "ZZZ");
     }
 
     #[test]
@@ -2519,6 +2729,44 @@ mod 測試 {
         assert_eq!(淨化容器路徑(r"C:\善\src\main.rs", 證據), "src/main.rs");
         assert_eq!(淨化容器路徑("/app/善/Cargo.toml", 證據), "Cargo.toml");
         assert_eq!(淨化容器路徑("src/main.rs", 證據), "src/main.rs");
+    }
+
+    #[test]
+    fn 模型給絕對路徑也能化為相對路徑() {
+        // 學校那次的實際情況：工作目錄是 sketch 資料夾，模型卻回傳絕對路徑，
+        // 舊版會拼成 C:/work/sk/work/sk/Blink.ino 然後說檔案不存在。
+        let 證據 = "C:/work/sk";
+        assert_eq!(淨化容器路徑("C:/work/sk/Blink.ino", 證據), "Blink.ino");
+        assert_eq!(淨化容器路徑(r"C:\work\sk\sub\a.ino", 證據), "sub/a.ino");
+        assert_eq!(淨化容器路徑("/mnt/c/work/sk/Blink.ino", 證據), "Blink.ino");
+        assert_eq!(淨化容器路徑("/app/Blink.ino", 證據), "Blink.ino");
+        // 大小寫不敏感（Windows 路徑本來就如此）
+        assert_eq!(淨化容器路徑("c:/WORK/SK/Blink.ino", 證據), "Blink.ino");
+    }
+
+    #[test]
+    fn 解碼文字認得gbk與各種bom() {
+        // Arduino IDE 在中文 Windows 存 .ino 常用 ANSI（GBK）
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        let (文, 編碼) = 解碼文字(&gbk);
+        assert_eq!(文, "中文");
+        assert_eq!(編碼, "GB18030");
+
+        let (文, 編碼) = 解碼文字(b"void setup() {}");
+        assert_eq!(文, "void setup() {}");
+        assert_eq!(編碼, "UTF-8");
+
+        let 帶bom = [0xEFu8, 0xBB, 0xBF, b'h', b'i'];
+        let (文, 編碼) = 解碼文字(&帶bom);
+        assert_eq!(文, "hi");
+        assert_eq!(編碼, "UTF-8 BOM");
+
+        let utf16: Vec<u8> = [0xFFu8, 0xFE].iter().copied()
+            .chain("中".encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        let (文, 編碼) = 解碼文字(&utf16);
+        assert_eq!(文, "中");
+        assert_eq!(編碼, "UTF-16LE");
     }
 
     #[test]

@@ -1,10 +1,13 @@
-# 輕量級多後端安全沙箱系統
+# 馭笈
 
 以 Rust 從零建構的 AI 代理執行框架，不依賴任何第三方 AI SDK，直接實作多後端協議適配、原子化工具原語與容器隔離沙箱。
+
+「馭」是駕馭，「笈」是書箱——把模型與工具收進一只可攜的箱子裡，讓它聽話地幹活。
 
 ## 核心特性
 
 - **多後端統一適配**：OpenRouter、Ollama、LM Studio、DeepSeek、Coarena，以及任意 OpenAI 相容供應商（只需設定 `base_url` + `api_key` + `model`）
+- **多模態**：Ctrl+V 直接貼上截圖、拖放圖片、系統原生選檔，圖片以 OpenAI 多模態格式送出（Ollama 自動轉成 `images` 欄位）
 - **五大原子工具**：`bash`、`read_file`、`write_file`、`web_search`、`fetch_url`，模型可自主呼叫並依錯誤回饋多輪自我修正（上限 5 步）
 - **四種執行環境**：WSL+Podman、Windows+Podman、WSL 無容器、Windows 無容器（Git Bash），可在介面一鍵切換，工具描述會同步反映當前環境
 - **三層縱深防禦**：路徑穿越阻斷、高風險指令黑名單、Podman 容器隔離（含 30 秒超時熔斷）
@@ -104,6 +107,34 @@ cp config.example.json config.json   # 填入 API 金鑰
   }
 }
 ```
+
+## 多模態
+
+三種把圖片交給模型的方式，都在圖形介面裡：
+
+| 方式 | 操作 |
+|---|---|
+| 貼上 | 截圖後在輸入框按 `Ctrl+V`（剪貼簿有圖就自動變成附件） |
+| 選檔 | 點輸入列右側「圖片」，開系統原生選檔視窗（可多選） |
+| 拖放 | 把圖片檔直接拖進視窗；拖資料夾則是切換工作目錄 |
+
+圖片會以 `data:image/png;base64,...` 內嵌，請求時組成 OpenAI 多模態陣列：
+
+```json
+{"role":"user","content":[
+  {"type":"text","text":"這張電路圖哪裡接錯？"},
+  {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBOR..."}}
+]}
+```
+
+Ollama 原生 `/api/chat` 不吃這種格式，會自動拆成 `content`（字串）+ `images`（純 base64 陣列）。
+
+幾點限制：
+
+- 單張上限 4 MB，超過會擋下來（多半是整頁截圖，base64 之後會把上下文撐爆）
+- 支援 PNG／JPEG／GIF／WebP，靠檔頭判斷而不是副檔名
+- 圖片不會寫進 `sessions.json`：一張截圖的 base64 就上 MB，存下去會讓存檔爆掉；重開後圖片消失，但文字脈絡仍在
+- 模型本身要看得懂圖（例如 `qwen2.5vl`、`llava`、`gpt-4o` 這類），純文字模型收到圖只會忽略或報錯
 
 ## 命令列指令
 

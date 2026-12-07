@@ -157,8 +157,83 @@ use crate::{結局, 對話請求, 對話響應, Message, 讀取後端種類};
 
 const 最大工具步數: usize = 5;
 
+/// 單張圖片的容量上限。超過多半是整頁截圖，base64 之後會把上下文撐爆，
+/// 也容易讓後端回 413。
+const 圖片上限位元組: usize = 4 * 1024 * 1024;
+
+// ==============================
+// 多模態：待送出的圖片附件
+// ==============================
+
+/// 一張待送出的圖片。`資料網址` 直接塞進 OpenAI 的 image_url，
+/// 縮圖只存在記憶體裡供介面預覽，不會進請求。
+struct 圖片附件 {
+    名稱: String,
+    資料網址: String,
+    縮圖: Option<egui::TextureHandle>,
+}
+
+impl 圖片附件 {
+    /// 由原始位元組建立；格式靠 magic number 判斷，不看副檔名（改名過的檔案也能用）
+    fn 由位元組(名稱: &str, 位元: &[u8], ctx: &egui::Context) -> Result<Self, String> {
+        if 位元.is_empty() {
+            return Err(format!("{} 是空檔案", 名稱));
+        }
+        if 位元.len() > 圖片上限位元組 {
+            return Err(format!(
+                "{} 有 {:.1} MB，超過 4 MB 上限；請先裁切或壓縮",
+                名稱,
+                位元.len() as f64 / 1048576.0
+            ));
+        }
+        let 資料網址 = adapter::圖片資料網址(位元).ok_or_else(|| {
+            format!("{} 不是支援的圖片格式（PNG／JPEG／GIF／WebP）", 名稱)
+        })?;
+        Ok(Self {
+            名稱: 名稱.to_string(),
+            資料網址,
+            縮圖: Self::建縮圖(位元, ctx),
+        })
+    }
+
+    /// 從剪貼簿的 RGBA 原始像素編成 PNG（剪貼簿不會給你現成的 PNG）
+    fn 由rgba(
+        寬: usize,
+        高: usize,
+        像素: &[u8],
+        ctx: &egui::Context,
+    ) -> Result<Self, String> {
+        use image::ImageEncoder;
+        let mut 緩衝 = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut 緩衝)
+            .write_image(像素, 寬 as u32, 高 as u32, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("剪貼簿圖片編碼失敗：{}", e))?;
+        Self::由位元組("剪貼簿.png", &緩衝, ctx)
+    }
+
+    fn 建縮圖(位元: &[u8], ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        let 圖 = image::load_from_memory(位元).ok()?;
+        let 縮 = 圖.thumbnail(96, 96).to_rgba8();
+        let 尺寸 = [縮.width() as usize, 縮.height() as usize];
+        let 顏色 = egui::ColorImage::from_rgba_unmultiplied(尺寸, 縮.as_raw());
+        Some(ctx.load_texture(
+            format!("縮圖-{}", 位元.len()),
+            顏色,
+            egui::TextureOptions::LINEAR,
+        ))
+    }
+}
+
+/// 讀剪貼簿裡的圖片。沒有圖片就回 None（此時讓 egui 照常貼上文字）。
+fn 剪貼簿圖片(ctx: &egui::Context) -> Option<圖片附件> {
+    let mut 剪貼 = arboard::Clipboard::new().ok()?;
+    let 圖 = 剪貼.get_image().ok()?;
+    圖片附件::由rgba(圖.width, 圖.height, &圖.bytes, ctx).ok()
+}
+
 enum 指令 {
-    對話(String),
+    /// 文字 + 圖片資料網址（data:image/...;base64,...）
+    對話(String, Vec<String>),
     切換後端(後端種類),
     改模型(String),
     設工具(工具策略),
@@ -430,12 +505,21 @@ async fn 處理指令(
     ctx: &egui::Context,
 ) {
     match 指令 {
-        指令::對話(文字) => {
+        指令::對話(文字, 圖片) => {
             推送(回報送, ctx, 回報::勞形(true));
             let 會話 = &mut 會話集[*目前];
             let 上下文 = &mut 會話.訊息;
             let 完整系統提示詞 = 組裝系統提示詞(系統提示詞, &會話.談資);
-            上下文.push(Message::起會("user", 文字));
+            if 圖片.is_empty() {
+                上下文.push(Message::起會("user", 文字));
+            } else {
+                推送(
+                    回報送,
+                    ctx,
+                    回報::一行(format!("[圖片] 已附上 {} 張，隨訊息送出", 圖片.len())),
+                );
+                上下文.push(Message::帶圖("user", 文字, 圖片));
+            }
 
             let 利器 = 建立利器(適配器.種類());
 
@@ -515,6 +599,7 @@ async fn 處理指令(
                             content: Some(Cow::Owned(執行結果)),
                             tool_calls: None,
                             tool_call_id: Some(工具.id.clone()),
+                            圖片: Vec::new(),
                         });
                     }
                     if 第幾步 == 最大工具步數 {
@@ -687,6 +772,10 @@ async fn 處理指令(
 
 pub struct GuiApp {
     輸入框: String,
+    /// 待送出圖片（貼上或選檔加入），送出後清空
+    待送圖片: Vec<圖片附件>,
+    /// 附圖相關的提示文字（格式不支援、超過大小…）
+    附件訊息: String,
     聊天記錄: Vec<String>,
     狀態列: String,
     忙碌: bool,
@@ -741,6 +830,8 @@ impl GuiApp {
 
         Self {
             輸入框: String::new(),
+            待送圖片: Vec::new(),
+            附件訊息: String::new(),
             聊天記錄: vec![format!("[系統] 中文字型：{}", 字型)],
             狀態列: "正在初始化…".into(),
             忙碌: false,
@@ -777,13 +868,78 @@ impl GuiApp {
 
     fn 送出(&mut self) {
         let 文字 = self.輸入框.trim().to_string();
-        if 文字.is_empty() || self.忙碌 {
+        // 只有圖片、沒有文字也要能送（例如「這張圖哪裡錯？」直接貼圖）
+        if (文字.is_empty() && self.待送圖片.is_empty()) || self.忙碌 {
             return;
         }
+        let 圖片: Vec<String> = self.待送圖片.iter().map(|圖| 圖.資料網址.clone()).collect();
         self.輸入框.clear();
-        self.聊天記錄.push(format!("你：{}", 文字));
+        self.待送圖片.clear();
+        self.附件訊息.clear();
+        if 圖片.is_empty() {
+            self.聊天記錄.push(format!("你：{}", 文字));
+        } else {
+            self.聊天記錄
+                .push(format!("你：{}（附圖 {} 張）", 文字, 圖片.len()));
+        }
         self.忙碌 = true;
-        let _ = self.指令送.send(指令::對話(文字));
+        let _ = self.指令送.send(指令::對話(文字, 圖片));
+    }
+
+    /// 把一張圖片加進待送清單，順便更新提示文字
+    fn 加入圖片(&mut self, 結果: Result<圖片附件, String>) {
+        match 結果 {
+            Ok(圖) => {
+                self.附件訊息 = format!("已附加：{}", 圖.名稱);
+                self.待送圖片.push(圖);
+            }
+            Err(訊息) => self.附件訊息 = 訊息,
+        }
+    }
+
+    /// 從檔案路徑讀一張圖（拖放、選檔共用）
+    fn 加入圖片檔(&mut self, 路徑: &std::path::Path, ctx: &egui::Context) {
+        let 名稱 = 路徑
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "圖片".into());
+        match std::fs::read(路徑) {
+            Ok(位元) => self.加入圖片(圖片附件::由位元組(&名稱, &位元, ctx)),
+            Err(e) => self.附件訊息 = format!("讀取 {} 失敗：{}", 名稱, e),
+        }
+    }
+
+    /// 系統原生選檔對話框（rfd）。比自製瀏覽器快，而且能直接用系統的「最近使用」。
+    fn 選擇圖片檔(&mut self, ctx: &egui::Context) {
+        let 目前 = adapter::工作目錄顯示();
+        let mut 對話 = rfd::FileDialog::new()
+            .set_title("選擇要給模型的圖片")
+            .add_filter("圖片", &["png", "jpg", "jpeg", "gif", "webp"]);
+        if std::path::Path::new(&目前).is_dir() {
+            對話 = 對話.set_directory(&目前);
+        }
+        if let Some(路徑組) = 對話.pick_files() {
+            for 路徑 in 路徑組 {
+                self.加入圖片檔(&路徑, ctx);
+            }
+        }
+    }
+
+    /// 系統原生資料夾選取。原本的自製瀏覽器保留（無需額外依賴），
+    /// 這裡多一條「一次跳到目標資料夾」的路。
+    fn 選擇工作目錄(&mut self) {
+        let 目前 = adapter::工作目錄顯示();
+        let mut 對話 = rfd::FileDialog::new().set_title("選擇工作目錄");
+        if std::path::Path::new(&目前).is_dir() {
+            對話 = 對話.set_directory(&目前);
+        }
+        if let Some(目錄) = 對話.pick_folder() {
+            adapter::設證據路徑(&目錄.to_string_lossy());
+            let 顯示 = adapter::工作目錄顯示();
+            self.目錄訊息 = format!("已切換：{}", 顯示);
+            self.瀏覽路徑 = 顯示;
+            self.已列路徑.clear();
+        }
     }
 
     fn 收取回報(&mut self) {
@@ -847,6 +1003,33 @@ impl eframe::App for GuiApp {
         let 送出鍵 = self.讀取輸入事件(ctx);
         // 把結果暫存，讓 ui() 使用（logic 與 ui 是不同方法，無法共用區域變數）
         self.待送出 = 送出鍵 && !self.注音組字中 && !self.忙碌;
+
+        // Ctrl+V：剪貼簿裡有圖片就當附件；沒有就放行，讓 egui 照常貼上文字
+        let 按下貼上 = ctx.input(|i| {
+            i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::V)
+        });
+        if 按下貼上 && !self.忙碌 {
+            if let Some(圖) = 剪貼簿圖片(ctx) {
+                self.加入圖片(Ok(圖));
+            }
+        }
+
+        // 拖放：資料夾 → 切工作目錄；圖片 → 附件
+        for 檔 in ctx.input(|i| i.raw.dropped_files.clone()) {
+            let 路徑 = 檔.path().to_path_buf();
+            if 路徑.as_os_str().is_empty() {
+                continue;
+            }
+            if 路徑.is_dir() {
+                adapter::設證據路徑(&路徑.to_string_lossy());
+                let 顯示 = adapter::工作目錄顯示();
+                self.目錄訊息 = format!("已切換：{}", 顯示);
+                self.瀏覽路徑 = 顯示;
+                self.已列路徑.clear();
+            } else {
+                self.加入圖片檔(&路徑, ctx);
+            }
+        }
     }
 
     /// 第二階段：只負責繪製。傳入的 Ui 沒有 margin，需自行包 Panel。
@@ -1221,6 +1404,8 @@ impl eframe::App for GuiApp {
                 }
             });
 
+        // 原生對話框不能在視窗閉包裡開（.open() 已借用 self），先記旗標，關窗後再執行
+        let mut 請求原生選取 = false;
         egui::Window::new("工作目錄（容器內 /app 的來源）")
             .open(&mut self.顯示目錄窗)
             .default_size([540.0, 420.0])
@@ -1307,40 +1492,112 @@ impl eframe::App for GuiApp {
                             self.目錄訊息 = "目錄不存在，無法套用".to_string();
                         }
                     }
+                    // 系統原生對話框：一次跳到目標資料夾，不用一層層點
+                    if ui
+                        .button("瀏覽…")
+                        .on_hover_text("用系統的資料夾選取視窗")
+                        .clicked()
+                    {
+                        請求原生選取 = true;
+                    }
                     if !self.目錄訊息.is_empty() {
                         ui.label(egui::RichText::new(&self.目錄訊息).small().weak());
                     }
                 });
             });
+        if 請求原生選取 {
+            self.選擇工作目錄();
+        }
 
         egui::Panel::bottom("輸入列").show(ui, |ui| {
             // 送出鍵與注音狀態已在 logic() 讀取（那時事件還沒被 TextEdit 吃掉）
+            // ---- 待送圖片：縮圖預覽，可逐張移除 ----
+            if !self.待送圖片.is_empty() {
+                let mut 移除 = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (序, 圖) in self.待送圖片.iter().enumerate() {
+                        ui.allocate_ui(egui::vec2(72.0, 78.0), |ui| {
+                            ui.vertical(|ui| {
+                                match &圖.縮圖 {
+                                    Some(貼圖) => {
+                                        ui.add(
+                                            egui::Image::new(
+                                                egui::load::SizedTexture::from_handle(貼圖),
+                                            )
+                                            .fit_to_exact_size(egui::vec2(64.0, 64.0)),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label("（無預覽）");
+                                    }
+                                }
+                                let 短名: String = 圖.名稱.chars().take(8).collect();
+                                if ui
+                                    .small_button(format!("✕ {}", 短名))
+                                    .on_hover_text(&圖.名稱)
+                                    .clicked()
+                                {
+                                    移除 = Some(序);
+                                }
+                            });
+                        });
+                    }
+                });
+                if let Some(序) = 移除 {
+                    self.待送圖片.remove(序);
+                    self.附件訊息.clear();
+                }
+            }
+            if !self.附件訊息.is_empty() {
+                ui.label(egui::RichText::new(&self.附件訊息).small().weak());
+            }
+
             // ---- 輸入框與按鈕：預留按鈕寬度，避免 multiline 把按鈕擠出視窗 ----
             let 按鈕寬 = 76.0;
+            let 圖片鈕寬 = 52.0;
             let 間距 = ui.spacing().item_spacing.x;
-            let 輸入框寬 = (ui.available_width() - 按鈕寬 - 間距).max(80.0);
+            let 輸入框寬 = (ui.available_width() - 按鈕寬 - 圖片鈕寬 - 間距 * 2.0).max(80.0);
 
             ui.horizontal(|ui| {
-                let 輸入框 = ui.add_enabled(
-                    !self.忙碌,
-                    egui::TextEdit::multiline(&mut self.輸入框)
-                        .hint_text("輸入訊息（Enter 送出 · Shift+Enter 換行）")
-                        .desired_rows(2)
-                        .desired_width(輸入框寬)
-                        // Enter 不再插入換行，改由我們判斷送出；换行改用 Shift+Enter
-                        .return_key(egui::KeyboardShortcut::new(
-                            egui::Modifiers::SHIFT,
-                            egui::Key::Enter,
-                        )),
-                );
+                // 貼上幾十行提示詞時，multiline 會一直長高，把整個輸入列撐到看不見
+                // （面板高度等於內容高度）。外面套一層限高的捲動區即可。
+                let mut 有焦點 = false;
+                egui::ScrollArea::vertical()
+                    .id_salt("輸入框捲動區")
+                    .max_height(160.0)
+                    .max_width(輸入框寬)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(輸入框寬);
+                        let 輸入框 = ui.add_enabled(
+                            !self.忙碌,
+                            egui::TextEdit::multiline(&mut self.輸入框)
+                                .hint_text("輸入訊息（Enter 送出 · Shift+Enter 換行 · Ctrl+V 貼圖）")
+                                .desired_rows(2)
+                                .desired_width(輸入框寬)
+                                // Enter 不再插入換行，改由我們判斷送出；换行改用 Shift+Enter
+                                .return_key(egui::KeyboardShortcut::new(
+                                    egui::Modifiers::SHIFT,
+                                    egui::Key::Enter,
+                                )),
+                        );
+                        有焦點 = 輸入框.has_focus();
+                    });
                 // Enter 送出（限非組字、非忙碌，且輸入框有焦點）
-                if 可以送出 && 輸入框.has_focus() {
+                if 可以送出 && 有焦點 {
                     self.送出();
                 }
 
                 // 按鈕固定在右側，給它明確的寬度與高度；忙碌時整組禁用（自動灰掉）
                 let 還沒送出 = !self.忙碌;
                 ui.add_enabled_ui(還沒送出, |ui| {
+                    if ui
+                        .add_sized([圖片鈕寬, 38.0], egui::Button::new("圖片"))
+                        .on_hover_text("選擇圖片檔（也可 Ctrl+V 貼上或直接拖放檔案）")
+                        .clicked()
+                    {
+                        self.選擇圖片檔(ui.ctx());
+                    }
                     if ui
                         .add_sized([按鈕寬, 38.0], egui::Button::new("送出"))
                         .clicked()
@@ -1383,7 +1640,7 @@ pub fn 啟動() -> 結局<()> {
     };
 
     eframe::run_native(
-        "coding_tools · 多後端對話",
+        "馭笈 · 多後端對話",
         選項,
         Box::new(|cc| Ok(Box::new(GuiApp::new(cc)))),
     )
