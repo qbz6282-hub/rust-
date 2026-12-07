@@ -231,6 +231,149 @@ fn 剪貼簿圖片(ctx: &egui::Context) -> Option<圖片附件> {
     圖片附件::由rgba(圖.width, 圖.height, &圖.bytes, ctx).ok()
 }
 
+// ==============================
+// 外觀：全域主題與單則訊息樣式
+// ==============================
+
+fn 混色(底: egui::Color32, 上: egui::Color32, 比例: f32) -> egui::Color32 {
+    let 比例 = 比例.clamp(0.0, 1.0);
+    let 取 = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * 比例) as u8;
+    egui::Color32::from_rgb(
+        取(底.r(), 上.r()),
+        取(底.g(), 上.g()),
+        取(底.b(), 上.b()),
+    )
+}
+
+fn 色轉字(色: egui::Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", 色.r(), 色.g(), 色.b())
+}
+
+fn 字轉色(字: &str) -> Option<egui::Color32> {
+    let 十六 = 字.trim().trim_start_matches('#');
+    if 十六.len() != 6 {
+        return None;
+    }
+    let 值 = u32::from_str_radix(十六, 16).ok()?;
+    Some(egui::Color32::from_rgb(
+        ((值 >> 16) & 0xff) as u8,
+        ((值 >> 8) & 0xff) as u8,
+        (值 & 0xff) as u8,
+    ))
+}
+
+/// 全域配色。原本只有「白底黑字／黑底白字」兩種，這裡讓背景、面板、文字、
+/// 強調色與陰影都能調，並且會寫回 config.json。
+#[derive(Clone, Copy, PartialEq)]
+struct 外觀設定 {
+    背景: egui::Color32,
+    面板: egui::Color32,
+    文字: egui::Color32,
+    強調: egui::Color32,
+    陰影: bool,
+}
+
+impl Default for 外觀設定 {
+    fn default() -> Self {
+        // 預設把純黑換成偏藍的深灰，長時間盯著比較不刺眼
+        Self {
+            背景: egui::Color32::from_rgb(0x12, 0x14, 0x1a),
+            面板: egui::Color32::from_rgb(0x1b, 0x1f, 0x27),
+            文字: egui::Color32::from_rgb(0xe6, 0xe8, 0xee),
+            強調: egui::Color32::from_rgb(0x4a, 0x9e, 0xff),
+            陰影: true,
+        }
+    }
+}
+
+impl 外觀設定 {
+    fn 深色系(&self) -> bool {
+        (self.背景.r() as u32 + self.背景.g() as u32 + self.背景.b() as u32) < 384
+    }
+
+    fn 轉視覺(&self) -> egui::Visuals {
+        let 深 = self.深色系();
+        let mut v = if 深 {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        v.panel_fill = self.背景;
+        v.window_fill = self.面板;
+        v.extreme_bg_color = self.面板;
+        v.faint_bg_color = 混色(self.背景, self.文字, 0.06);
+        v.override_text_color = Some(self.文字);
+        v.hyperlink_color = self.強調;
+        // 選取時的藍底：用強調色壓暗一點，字才看得清楚
+        v.selection.bg_fill = 混色(self.背景, self.強調, 0.55);
+        v.selection.stroke = egui::Stroke::new(1.0, self.強調);
+
+        v.widgets.noninteractive.bg_fill = self.面板;
+        v.widgets.noninteractive.fg_stroke.color = self.文字;
+        v.widgets.inactive.weak_bg_fill = 混色(self.背景, self.文字, 0.07);
+        v.widgets.inactive.bg_fill = 混色(self.背景, self.文字, 0.12);
+        v.widgets.hovered.weak_bg_fill = 混色(self.背景, self.強調, 0.22);
+        v.widgets.hovered.bg_fill = 混色(self.背景, self.強調, 0.32);
+        v.widgets.active.bg_fill = 混色(self.背景, self.強調, 0.48);
+        v.widgets.active.weak_bg_fill = 混色(self.背景, self.強調, 0.40);
+
+        let 影 = if self.陰影 {
+            egui::epaint::Shadow {
+                offset: [0, 5],
+                blur: 20,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(if 深 { 150 } else { 60 }),
+            }
+        } else {
+            egui::epaint::Shadow::NONE
+        };
+        v.window_shadow = 影;
+        v.popup_shadow = 影;
+        v
+    }
+
+    /// 讀 config.json 的 appearance 節點；沒存過就用預設
+    fn 讀取() -> Self {
+        let 預設 = Self::default();
+        let 讀 = |鍵: &str, 原: egui::Color32| {
+            let 字 = adapter::設定值("appearance", 鍵, "", "");
+            字轉色(&字).unwrap_or(原)
+        };
+        Self {
+            背景: 讀("bg", 預設.背景),
+            面板: 讀("panel", 預設.面板),
+            文字: 讀("text", 預設.文字),
+            強調: 讀("accent", 預設.強調),
+            陰影: adapter::設定值("appearance", "shadow", "", "1") != "0",
+        }
+    }
+
+    fn 存檔(&self) {
+        adapter::設值("appearance", "bg", &色轉字(self.背景));
+        adapter::設值("appearance", "panel", &色轉字(self.面板));
+        adapter::設值("appearance", "text", &色轉字(self.文字));
+        adapter::設值("appearance", "accent", &色轉字(self.強調));
+        adapter::設值("appearance", "shadow", if self.陰影 { "1" } else { "0" });
+    }
+}
+
+/// 單則訊息的額外樣式（選取後從浮動列指定）
+#[derive(Clone, Copy, Default)]
+struct 訊息樣式 {
+    顏色: Option<egui::Color32>,
+    陰影: bool,
+}
+
+/// 浮動列上的色票
+const 色票: [(&str, egui::Color32); 6] = [
+    ("紅", egui::Color32::from_rgb(0xff, 0x7b, 0x72)),
+    ("橙", egui::Color32::from_rgb(0xff, 0xa9, 0x4d)),
+    ("黃", egui::Color32::from_rgb(0xff, 0xd9, 0x3d)),
+    ("綠", egui::Color32::from_rgb(0x5a, 0xd6, 0x8a)),
+    ("藍", egui::Color32::from_rgb(0x5a, 0xb8, 0xff)),
+    ("紫", egui::Color32::from_rgb(0xc0, 0x8c, 0xff)),
+];
+
 enum 指令 {
     /// 文字 + 圖片資料網址（data:image/...;base64,...）
     對話(String, Vec<String>),
@@ -776,6 +919,15 @@ pub struct GuiApp {
     待送圖片: Vec<圖片附件>,
     /// 附圖相關的提示文字（格式不支援、超過大小…）
     附件訊息: String,
+    /// 全域配色
+    外觀: 外觀設定,
+    顯示外觀窗: bool,
+    /// 單則訊息的額外樣式，key 是聊天記錄的索引
+    訊息樣式: std::collections::BTreeMap<usize, 訊息樣式>,
+    /// 使用者剛選取了哪一則訊息（用來決定浮動樣式列要作用在誰身上）
+    選取訊息: Option<usize>,
+    /// 浮動樣式列的顯示位置
+    樣式列位置: Option<egui::Pos2>,
     聊天記錄: Vec<String>,
     狀態列: String,
     忙碌: bool,
@@ -823,6 +975,9 @@ pub struct GuiApp {
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let 字型 = 載入中文字型(&cc.egui_ctx);
+        // 開場就把上次存下來的主題套上，不然第一幀會閃一下預設深色
+        let 外觀 = 外觀設定::讀取();
+        cc.egui_ctx.set_visuals(外觀.轉視覺());
 
         let (指令送, 指令收) = mpsc::channel();
         let (回報送, 回報收) = mpsc::channel();
@@ -832,6 +987,11 @@ impl GuiApp {
             輸入框: String::new(),
             待送圖片: Vec::new(),
             附件訊息: String::new(),
+            外觀,
+            顯示外觀窗: false,
+            訊息樣式: std::collections::BTreeMap::new(),
+            選取訊息: None,
+            樣式列位置: None,
             聊天記錄: vec![format!("[系統] 中文字型：{}", 字型)],
             狀態列: "正在初始化…".into(),
             忙碌: false,
@@ -1195,8 +1355,17 @@ impl eframe::App for GuiApp {
                 if ui.button("系統提示詞").clicked() {
                     self.顯示系統提示詞 = !self.顯示系統提示詞;
                 }
+                if ui
+                    .button("外觀")
+                    .on_hover_text("背景／文字／強調色與陰影")
+                    .clicked()
+                {
+                    self.顯示外觀窗 = !self.顯示外觀窗;
+                }
                 if ui.add_enabled(!self.忙碌, egui::Button::new("清空對話")).clicked() {
                     self.聊天記錄.clear();
+                    self.訊息樣式.clear();
+                    self.選取訊息 = None;
                     let _ = self.指令送.send(指令::清空);
                 }
 
@@ -1615,17 +1784,255 @@ impl eframe::App for GuiApp {
             }
         });
 
+        // ---- 外觀：全域配色 ----
+        if self.顯示外觀窗 {
+            let mut 套用 = false;
+            let mut 存檔 = false;
+            egui::Window::new("外觀")
+                .default_size([300.0, 260.0])
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(egui::RichText::new("預設主題").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for (名, 設定) in [
+                            ("深夜", 外觀設定::default()),
+                            (
+                                "終端",
+                                外觀設定 {
+                                    背景: egui::Color32::from_rgb(0x00, 0x0a, 0x06),
+                                    面板: egui::Color32::from_rgb(0x05, 0x14, 0x0d),
+                                    文字: egui::Color32::from_rgb(0x4a, 0xf0, 0x9a),
+                                    強調: egui::Color32::from_rgb(0x00, 0xff, 0x9c),
+                                    陰影: true,
+                                },
+                            ),
+                            (
+                                "紙張",
+                                外觀設定 {
+                                    背景: egui::Color32::from_rgb(0xf6, 0xf2, 0xe8),
+                                    面板: egui::Color32::from_rgb(0xff, 0xfd, 0xf7),
+                                    文字: egui::Color32::from_rgb(0x2b, 0x26, 0x1e),
+                                    強調: egui::Color32::from_rgb(0xb4, 0x62, 0x2a),
+                                    陰影: true,
+                                },
+                            ),
+                            (
+                                "藍灰",
+                                外觀設定 {
+                                    背景: egui::Color32::from_rgb(0x1d, 0x24, 0x2f),
+                                    面板: egui::Color32::from_rgb(0x26, 0x30, 0x3d),
+                                    文字: egui::Color32::from_rgb(0xdf, 0xe7, 0xf2),
+                                    強調: egui::Color32::from_rgb(0x5a, 0xa9, 0xff),
+                                    陰影: true,
+                                },
+                            ),
+                        ] {
+                            if ui.button(名).clicked() {
+                                self.外觀 = 設定;
+                                套用 = true;
+                                存檔 = true;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("自訂").strong());
+                    let mut 改了 = false;
+                    改了 |= ui
+                        .horizontal(|ui| {
+                            ui.label("背景");
+                            套用 |= ui.color_edit_button_srgba(&mut self.外觀.背景).changed();
+                            ui.label("面板");
+                            套用 |= ui.color_edit_button_srgba(&mut self.外觀.面板).changed();
+                            false
+                        })
+                        .inner;
+                    改了 |= ui
+                        .horizontal(|ui| {
+                            ui.label("文字");
+                            套用 |= ui.color_edit_button_srgba(&mut self.外觀.文字).changed();
+                            ui.label("強調");
+                            套用 |= ui.color_edit_button_srgba(&mut self.外觀.強調).changed();
+                            false
+                        })
+                        .inner;
+                    let _ = 改了;
+                    套用 |= ui.checkbox(&mut self.外觀.陰影, "視窗與彈窗陰影").changed();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("套用並記住").clicked() {
+                            self.外觀.存檔();
+                            self.聊天記錄.push("[系統] 外觀已儲存到 config.json".to_string());
+                        }
+                        if ui.button("恢復預設").clicked() {
+                            self.外觀 = 外觀設定::default();
+                            套用 = true;
+                            存檔 = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "提示：在聊天區拖曳選取文字，放開後會出現上色工具列。",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+            if 存檔 {
+                self.外觀.存檔();
+            }
+            if 套用 {
+                ui.ctx().set_visuals(self.外觀.轉視覺());
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
-                    for 行 in &self.聊天記錄 {
-                        ui.label(egui::RichText::new(行));
+                    // 迴圈內不能直接改 self（借用了聊天記錄），先收集再套用
+                    let mut 新選取: Option<(usize, egui::Pos2)> = None;
+                    let mut 待套樣式: Option<(usize, 訊息樣式)> = None;
+                    for (序, 行) in self.聊天記錄.iter().enumerate() {
+                        let 樣式 = self.訊息樣式.get(&序).copied().unwrap_or_default();
+                        let mut 文字 = egui::RichText::new(行);
+                        if let Some(色) = 樣式.顏色 {
+                            文字 = 文字.color(色);
+                        }
+                        let 標籤 = egui::Label::new(文字).selectable(true);
+                        let 回應 = if 樣式.陰影 {
+                            egui::Frame::new()
+                                .fill(混色(self.外觀.背景, self.外觀.文字, 0.08))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .corner_radius(6)
+                                .show(ui, |ui| ui.add(標籤))
+                                .inner
+                        } else {
+                            ui.add(標籤)
+                        };
+                        // 拖曳選取後放開 → 記住是哪一則、在哪裡彈出工具列
+                        if 回應.drag_stopped() {
+                            if let Some(位) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                                新選取 = Some((序, 位));
+                            }
+                        }
+                        // 右鍵也能叫出同一組選項（不想拖曳時的替代路徑）
+                        回應.context_menu(|ui| {
+                            ui.label(egui::RichText::new("文字顏色").small().weak());
+                            ui.horizontal(|ui| {
+                                for (名, 色) in 色票 {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("●").color(色).size(16.0),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(名)
+                                        .clicked()
+                                    {
+                                        待套樣式 = Some((
+                                            序,
+                                            訊息樣式 {
+                                                顏色: Some(色),
+                                                ..樣式
+                                            },
+                                        ));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            let mut 影 = 樣式.陰影;
+                            if ui.checkbox(&mut 影, "加上陰影底色").changed() {
+                                待套樣式 = Some((
+                                    序,
+                                    訊息樣式 {
+                                        陰影: 影,
+                                        ..樣式
+                                    },
+                                ));
+                            }
+                            if ui.button("恢復原樣").clicked() {
+                                待套樣式 = Some((序, 訊息樣式::default()));
+                                ui.close();
+                            }
+                        });
                         ui.add_space(3.0);
+                    }
+                    if let Some((序, 位)) = 新選取 {
+                        self.選取訊息 = Some(序);
+                        self.樣式列位置 = Some(位);
+                    }
+                    if let Some((序, 樣式)) = 待套樣式 {
+                        if 樣式.顏色.is_none() && !樣式.陰影 {
+                            self.訊息樣式.remove(&序);
+                        } else {
+                            self.訊息樣式.insert(序, 樣式);
+                        }
                     }
                 });
         });
+
+        // ---- 選取後的浮動樣式列 ----
+        if let (Some(序), Some(位)) = (self.選取訊息, self.樣式列位置) {
+            let 目前 = self.訊息樣式.get(&序).copied().unwrap_or_default();
+            let mut 關閉 = false;
+            let mut 套用: Option<訊息樣式> = None;
+            egui::Area::new(egui::Id::unique("樣式浮動列"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(
+                    位.x.clamp(8.0, ui.ctx().content_rect().width() - 260.0),
+                    (位.y - 46.0).max(8.0),
+                ))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("顏色").small().weak());
+                            for (名, 色) in 色票 {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("●").color(色).size(16.0),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(名)
+                                    .clicked()
+                                {
+                                    套用 = Some(訊息樣式 {
+                                        顏色: Some(色),
+                                        ..目前
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            let mut 影 = 目前.陰影;
+                            if ui.checkbox(&mut 影, "陰影").changed() {
+                                套用 = Some(訊息樣式 { 陰影: 影, ..目前 });
+                            }
+                            if ui.button("重設").clicked() {
+                                套用 = Some(訊息樣式::default());
+                            }
+                            if ui.button("✕").clicked() {
+                                關閉 = true;
+                            }
+                        });
+                    });
+                });
+            if let Some(新) = 套用 {
+                if 新.顏色.is_none() && !新.陰影 {
+                    self.訊息樣式.remove(&序);
+                } else {
+                    self.訊息樣式.insert(序, 新);
+                }
+                關閉 = true;
+            }
+            if 關閉 {
+                self.選取訊息 = None;
+                self.樣式列位置 = None;
+            }
+        }
 
     }
 }

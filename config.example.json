@@ -8,7 +8,10 @@
   },
   "container": {
     "use_podman": true,
-    "use_wsl": true
+    "use_wsl": true,
+    "image": "",
+    "image_python": "docker.io/library/python:3.12-slim",
+    "image_rust": "docker.io/library/rust:1-slim-bookworm"
   },
   "deepseek": {
     "api_key": "",
@@ -57,5 +60,12 @@
   "search_provider": "auto",
   "timeout_secs": 300,
   "tools": "auto",
-  "persist_sessions": true
+  "persist_sessions": true,
+  "appearance": {
+    "bg": "#12141a",
+    "panel": "#1b1f27",
+    "text": "#e6e8ee",
+    "accent": "#4a9eff",
+    "shadow": "1"
+  }
 }

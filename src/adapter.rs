@@ -166,17 +166,43 @@ pub fn 設定檔位置() -> &'static str {
 
 /// 執行期設定單一鍵值並寫回 config.json（供 GUI 切換通用供應商等使用）。
 /// 節點為空字串代表寫在頂層。
+/// 把值塞進設定樹的指定節點；節點不存在就順手建一個空物件。
+/// 抽成純函式是為了能測：`設值` 會直接寫真正的 config.json，測試不能碰。
+fn 設值進(設定: &mut Value, 節點: &str, 鍵: &str, 值: &str) -> bool {
+    if !設定.is_object() {
+        return false;
+    }
+    if 節點.is_empty() {
+        return match 設定.as_object_mut() {
+            Some(物件) => {
+                物件.insert(鍵.to_string(), json!(值));
+                true
+            }
+            None => false,
+        };
+    }
+    if 設定.get(節點).is_none() {
+        設定[節點] = json!({});
+    }
+    match 設定.get_mut(節點).and_then(Value::as_object_mut) {
+        Some(物件) => {
+            物件.insert(鍵.to_string(), json!(值));
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn 設值(節點: &str, 鍵: &str, 值: &str) {
     if let Ok(文字) = std::fs::read_to_string(設定檔位置()) {
         if let Ok(mut 設定) = serde_json::from_str::<Value>(&文字) {
-            let 目標 = if 節點.is_empty() {
-                Some(&mut 設定)
-            } else {
-                設定.get_mut(節點)
-            };
-            if let Some(物件) = 目標.and_then(Value::as_object_mut) {
-                物件.insert(鍵.to_string(), json!(值));
-                let _ = std::fs::write(設定檔位置(), serde_json::to_string_pretty(&物件).unwrap_or_default());
+            if 設值進(&mut 設定, 節點, 鍵, 值) {
+                // 這裡一定要寫回整份 `設定`，不能只寫該節點：
+                // 只寫節點會把 config.json 換成只剩那一小塊，其餘設定（含 API 金鑰）全部消失。
+                let _ = std::fs::write(
+                    設定檔位置(),
+                    serde_json::to_string_pretty(&設定).unwrap_or_default(),
+                );
             }
         }
     }
@@ -1563,9 +1589,11 @@ pub async fn 診斷報告() -> String {
         }
     ));
     報.push_str("\n--- 實際執行 pwd 與 ls /app ---\n");
+    let 映像 = 選映像("");
+    報.push_str(&format!("使用映像：{}\n", 映像));
     let 結果 = 容器執事(
         證據路徑現值().as_str(),
-        "docker.io/library/python:3.12-slim",
+        &映像,
         "pwd; echo '--- /app 內容 ---'; ls -la /app 2>&1 | head -20",
         true,
     )
@@ -1699,15 +1727,8 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
             if let Err(訊息) = 檢查危險指令(指令) {
                 return 訊息.to_string();
             }
-            let 映像 = if 指令.contains("cargo ")
-                || 指令.contains("rustc ")
-                || 指令.contains("cargo\t")
-            {
-                "docker.io/library/rust:1-slim-bookworm"
-            } else {
-                "docker.io/library/python:3.12-slim"
-            };
-            容器執事(證據路徑, 映像, 指令, true).await
+            let 映像 = 選映像(指令);
+            容器執事(證據路徑, &映像, 指令, true).await
         }
         "read_file" => {
             let 路徑 = 參數["path"].as_str().unwrap_or("");
@@ -1739,7 +1760,7 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                  \x20 printf '\\n'\n\
                  fi"
             );
-            容器執事(證據路徑, "docker.io/library/python:3.12-slim", &指令, false).await
+            容器執事(證據路徑, &選映像(""), &指令, false).await
         }
         "write_file" => {
             let 路徑 = 參數["path"].as_str().unwrap_or("");
@@ -1760,7 +1781,7 @@ pub async fn 執行工具(用戶: &Client, 名稱: &str, 參數文字: &str, 證
                 "p=$(echo '{}' | base64 -d); mkdir -p \"/app/$(dirname \"$p\")\" && echo '{}' | base64 -d > \"/app/$p\" && echo '[write_file] 已寫入: '\"$p\"",
                 路徑密文, 內容密文
             );
-            容器執事(證據路徑, "docker.io/library/python:3.12-slim", &指令, true).await
+            容器執事(證據路徑, &選映像(""), &指令, true).await
         }
         "fetch_url" => {
             let 網址 = 參數["url"].as_str().unwrap_or("").trim();
@@ -2021,6 +2042,37 @@ pub fn 圖片資料網址(位元: &[u8]) -> Option<String> {
         格式,
         general_purpose::STANDARD.encode(位元)
     ))
+}
+
+/// 決定這次要用哪個沙箱映像。
+///
+/// 1. `container.image` 有設 → 一律用它。這是留給「自建合一映像」的路：
+///    例如自己烤一個 rust + python + gcc 都在的 image，就不必再靠指令猜。
+/// 2. 沒設 → 依指令猜：出現 cargo／rustc 用 rust 映像，其餘用 python。
+///
+/// 猜測天生不可靠（`cargo` 字串也可能出現在別的地方），所以只要任務會混用
+/// 兩種語言，就該走第 1 條。
+fn 選映像(指令: &str) -> String {
+    let 通用 = 設定值("container", "image", "CONTAINER_IMAGE", "");
+    if !通用.trim().is_empty() {
+        return 通用.trim().to_string();
+    }
+    let 用rust = 指令.contains("cargo") || 指令.contains("rustc");
+    if 用rust {
+        設定值(
+            "container",
+            "image_rust",
+            "CONTAINER_IMAGE_RUST",
+            "docker.io/library/rust:1-slim-bookworm",
+        )
+    } else {
+        設定值(
+            "container",
+            "image_python",
+            "CONTAINER_IMAGE_PYTHON",
+            "docker.io/library/python:3.12-slim",
+        )
+    }
 }
 
 /// 找 podman 執行檔：優先使用 exe 旁邊的可攜版（podman\ 或同層），其次 PATH。
@@ -2698,6 +2750,32 @@ mod 測試 {
         // content 必須回到字串，圖走 images 且去掉 data URL 前綴
         assert_eq!(v["messages"][0]["content"], "看圖");
         assert_eq!(v["messages"][0]["images"][0], "ZZZ");
+    }
+
+    #[test]
+    fn 設值只改指定鍵不動其他設定() {
+        // 這條是防回歸：舊版把「節點物件」當成整份設定寫回，
+        // 一改 appearance 就會把 config.json 洗成只剩那個節點，金鑰全沒。
+        let mut 設定 = json!({
+            "coarena": { "api_key": "sk-不該消失" },
+            "container": { "use_wsl": true },
+            "evidence_path": "C:/work"
+        });
+        assert!(設值進(&mut 設定, "appearance", "bg", "#101010"));
+        assert!(設值進(&mut 設定, "", "evidence_path", "D:/x"));
+
+        assert_eq!(設定["appearance"]["bg"], "#101010");
+        assert_eq!(設定["evidence_path"], "D:/x");
+        // 其餘節點必須原封不動
+        assert_eq!(設定["coarena"]["api_key"], "sk-不該消失");
+        assert_eq!(設定["container"]["use_wsl"], true);
+        // 節點不存在時要順手建立，否則 appearance 永遠存不進去
+        assert!(設值進(&mut 設定, "新節點", "k", "v"));
+        assert_eq!(設定["新節點"]["k"], "v");
+        // 但節點若存在卻不是物件，就不該硬改
+        設定["壞節點"] = json!(42);
+        assert!(!設值進(&mut 設定, "壞節點", "k", "v"));
+        assert_eq!(設定["壞節點"], 42);
     }
 
     #[test]

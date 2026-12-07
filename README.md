@@ -136,6 +136,44 @@ Ollama 原生 `/api/chat` 不吃這種格式，會自動拆成 `content`（字�
 - 圖片不會寫進 `sessions.json`：一張截圖的 base64 就上 MB，存下去會讓存檔爆掉；重開後圖片消失，但文字脈絡仍在
 - 模型本身要看得懂圖（例如 `qwen2.5vl`、`llava`、`gpt-4o` 這類），純文字模型收到圖只會忽略或報錯
 
+## 沙箱映像
+
+`bash` 工具預設依指令猜映像（出現 `cargo`／`rustc` 用 Rust，其餘用 Python）：
+
+```json
+"container": {
+  "image": "",
+  "image_python": "docker.io/library/python:3.12-slim",
+  "image_rust": "docker.io/library/rust:1-slim-bookworm"
+}
+```
+
+猜測天生不可靠——`cargo` 這個字也可能出現在別的地方，而且 Rust 映像沒有 Python、Python 映像沒有 gcc。**同一次任務要混用多種語言時，自己烤一個合一映像**，填進 `image` 就一律用它：
+
+```dockerfile
+FROM docker.io/library/rust:1-slim-bookworm
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 python3-pip python3-pytest && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+```
+
+```bash
+podman build -t quanji-sandbox:latest -f sandbox.Dockerfile .
+```
+
+```json
+"container": { "image": "localhost/quanji-sandbox:latest" }
+```
+
+代價是映像大不少（Rust 基底約 700 MB，再加 Python 約 150 MB），第一次拉取會久一點；好處是工具鏈齊全，不會再因為「這條指令剛好需要另一個語言」而失敗。
+
+## 外觀
+
+工具列的「外觀」可調背景、面板、文字、強調色與陰影，內建深夜／終端／紙張／藍灰四套預設，設定會寫回 `config.json` 的 `appearance` 節點。
+
+在聊天區**拖曳選取文字**，放開後會浮出工具列，可給那一則訊息上色或加陰影底色；右鍵也有同一組選項。「清空對話」會一併清掉這些樣式。
+
 ## 命令列指令
 
 | 指令 | 說明 |
