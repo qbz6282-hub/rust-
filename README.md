@@ -54,6 +54,10 @@
 
 ## 建置與執行
 
+> 已經下載發行包、沒有要自己編譯的人，直接跳到 [整合版：解壓後怎麼用](#整合版解壓後怎麼用)。
+
+從原始碼建置：
+
 ```bash
 cargo build --release
 cp config.example.json config.json   # 填入 API 金鑰
@@ -84,12 +88,80 @@ cp config.example.json config.json   # 填入 API 金鑰
 
 ### 發行包差異
 
-| 檔案 | 內容 |
-|---|---|
-| `coding_tools-vX.Y.Z-windows-x64.zip` | `coding_tools.exe` + `config.json`，需自備 Podman／WSL／Git Bash |
-| `coding_tools-vX.Y.Z-windows-x64-podman.zip` | 同上，另附可攜版 `podman\`，解壓即具備 Windows+Podman 環境 |
+| 檔案 | 內容 | 適合誰 |
+|---|---|---|
+| `coding_tools-vX.Y.Z-windows-x64.zip` | `coding_tools.exe` + `config.json` + `README.txt` | 已經有 WSL／Podman／Git Bash 的人 |
+| `coding_tools-vX.Y.Z-windows-x64-podman.zip` | 同上，另附可攜版 `podman\` | 不想另外裝 Podman 的人 |
 
-整合版會優先使用 exe 旁的 `podman\podman.exe`；首次執行容器工具時會自動 `podman machine init`（需下載 VM 映像，約數分鐘）並啟動，之後閒置會自行停止、再次使用時自動喚醒。
+### 整合版：解壓後怎麼用
+
+以下命令都在解壓出來的資料夾裡執行（`podman\` 必須跟 `coding_tools.exe` 同層，搬動時要整個資料夾一起搬）。
+
+**1. 填金鑰**：用記事本打開 `config.json`，至少填一個後端的 `api_key`：
+
+```bat
+notepad config.json
+```
+
+**2. 建立並啟動 podman machine**（只需做一次，會下載 VM 映像，依網速數分鐘）：
+
+```bat
+podman\podman.exe machine init
+podman\podman.exe machine start
+```
+
+> 跳過這步也可以——第一次用到 `bash` 工具時程式會自動做，只是看不到進度，會覺得卡住。
+> 如果 machine 已經存在，`init` 會回 `machine already exists`，直接忽略、接著跑 `start` 就好。
+
+**3. 先拉好沙箱映像**（可選，但強烈建議，不然第一次執行工具會卡在拉取）：
+
+```bat
+podman\podman.exe pull docker.io/library/python:3.12-slim
+podman\podman.exe pull docker.io/library/rust:1-slim-bookworm
+```
+
+**4. 環境自檢**（確認路徑換算、podman 位置、容器能不能跑）：
+
+```bat
+coding_tools.exe --cli
+```
+
+進入後輸入 `診斷`，看完輸入 `跑路` 離開。正常的話會看到 `模式：Windows + Podman 容器`、`podman 路徑：...\podman\podman.exe`，以及一段 `執行成功 (狀態碼 0)`。
+
+**5. 啟動圖形介面**：直接雙擊 `coding_tools.exe`，或
+
+```bat
+coding_tools.exe
+```
+
+#### 日常操作
+
+`podman machine` 閒置一段時間會自己停掉，程式下次用到時會自動喚醒（約 10 秒）。想手動控制：
+
+```bat
+podman\podman.exe machine list
+podman\podman.exe machine start
+podman\podman.exe machine stop
+```
+
+> 注意：請一律用 `podman\podman.exe` 這種相對路徑。直接打 `podman` 會用到系統 PATH 裡的版本，兩邊的 machine 設定可能不同，症狀會很怪。
+
+VM 映像與 machine 資料放在 `%USERPROFILE%\.local\share\containers\podman\`，佔幾百 MB 到數 GB。要徹底清掉：
+
+```bat
+podman\podman.exe machine rm -f podman-machine-default
+```
+
+#### 常見錯誤對照
+
+| 訊息 | 意思 | 怎麼處理 |
+|---|---|---|
+| `Cannot connect to Podman` | machine 沒啟動 | `podman\podman.exe machine start` |
+| `ssh: rejected: connect failed ("open failed")` | machine 顯示執行中，但 VM 內的服務沒起來 | `machine stop` → `machine start`；再不行 `wsl --shutdown`，然後重新 `machine start` |
+| `proxyconnect ... connection refused` | machine 是獨立 VM，連不到 `127.0.0.1` 的代理 | 關掉系統代理，或改用「WSL + Podman」模式 |
+| `工作目錄不存在` | `evidence_path` 指向不存在的資料夾 | 介面上方「工作目錄」按鈕重新選，或直接輸入 `C:\` |
+
+想改用自己系統已裝的 Podman，把 `podman\` 資料夾整個刪掉即可——程式找不到可攜版就會退回 PATH 上的 `podman`。
 
 ## 設定
 
