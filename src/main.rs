@@ -175,24 +175,29 @@ pub(crate) fn 證據路徑() -> String {
     adapter::證據路徑現值()
 }
 
-/// 優先順序：命令列第一個參數 > AI_BACKEND > config.json 的 backend > 預設 ollama
+/// 優先順序：命令列第一個參數 > AI_BACKEND > config.json 的 backend > 預設 generic
 pub(crate) fn 讀取後端種類() -> 後端種類 {
     // 只取「非旗標」的第一個位置參數；--cli、--help 這類開頭 -- 的一律略過，
     // 否則 GUI 模式或帶旗標啟動時會把旗標誤認成後端名稱。
     let 指定 = std::env::args()
         .skip(1)
         .find(|a| !a.starts_with("--"))
-        .unwrap_or_else(|| adapter::設定值("", "backend", "AI_BACKEND", "ollama"));
+        .unwrap_or_else(|| adapter::設定值("", "backend", "AI_BACKEND", "generic"));
+
+    // 舊用法 `--cli ollama`：名字已經併進通用，順手指定供應商
+    if let Some(供應商) = 後端種類::舊名轉供應商(&指定) {
+        adapter::設值("", "generic_provider", 供應商);
+    }
 
     match 後端種類::解析(&指定) {
         Some(種類) => 種類,
         None => {
             eprintln!(
-                "未知後端 '{}'，可用：{}；已改用 ollama",
+                "未知後端 '{}'，可用：{}；已改用 generic",
                 指定,
                 後端種類::選單()
             );
-            後端種類::Ollama
+            後端種類::通用
         }
     }
 }
@@ -217,6 +222,9 @@ fn 工具痕跡數(上下文: &[Message<'static>]) -> usize {
 // ================= 進入點 =================
 
 fn main() -> 結局<()> {
+    // 舊版的 openrouter／ollama／lmstudio 設定要先搬進 providers，
+    // 否則升級後第一次啟動會找不到後端。
+    adapter::遷移舊後端();
 
     // 預設啟動圖形介面；加 --cli 回到原本的命令列模式。
     // eframe::run_native 會接管主執行緒，所以 main 必須是同步函式，

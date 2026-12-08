@@ -270,12 +270,11 @@ pub fn 設定布林(節點: &str, 鍵: &str, 環境鍵: &str, 預設: bool) -> b
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum 後端種類 {
-    OpenRouter,
-    Ollama,
-    LMStudio,
+    /// 專屬協議，另有服務端工具（web_search / read_url）
     DeepSeek,
     Coarena,
-    /// 通用 OpenAI 相容後端：只需 config 提供 base_url + api_key + model
+    /// 通用 OpenAI 相容後端：只要 config 的 providers 提供 base_url + api_key + model。
+    /// OpenRouter、Ollama、LM Studio 都走這條（它們的 /v1 都是相容格式）。
     通用,
 }
 
@@ -292,18 +291,28 @@ match self{
     }*/
     pub fn 解析(名: &str) -> Option<Self> {
         match 名.trim().to_ascii_lowercase().as_str() {
-            "openrouter" | "or" | "雲端" => Some(Self::OpenRouter),
-            "ollama" | "ol"|"羊駝" => Some(Self::Ollama),
-            "lmstudio" | "lm-studio" | "lms" | "lm" => Some(Self::LMStudio),
-            "deepseek" | "ds" | "深度求索"|"深度探索" => Some(Self::DeepSeek),
+            "deepseek" | "ds" | "深度求索" | "深度探索" => Some(Self::DeepSeek),
             "coarena" | "co" | "競技場" => Some(Self::Coarena),
-            "generic" | "通用" | "自訂" => Some(Self::通用),
+            // 舊版的獨立後端名稱保留著，一律導到通用（實際供應商由 generic_provider 決定）
+            "generic" | "通用" | "自訂" | "openrouter" | "or" | "雲端" | "ollama" | "ol"
+            | "羊駝" | "lmstudio" | "lm-studio" | "lms" | "lm" => Some(Self::通用),
+            _ => None,
+        }
+    }
+
+    /// 舊版獨立後端名稱 → providers 的鍵。用來把 `後端 ollama` 這種舊用法
+    /// 轉成「通用 + providers.ollama」，設定與指令都不會斷。
+    pub fn 舊名轉供應商(名: &str) -> Option<&'static str> {
+        match 名.trim().to_ascii_lowercase().as_str() {
+            "openrouter" | "or" | "雲端" => Some("openrouter"),
+            "ollama" | "ol" | "羊駝" => Some("ollama"),
+            "lmstudio" | "lm-studio" | "lms" | "lm" => Some("lmstudio"),
             _ => None,
         }
     }
 
     pub fn 選單() -> &'static str {
-        "openrouter | ollama | lmstudio | deepseek | coarena | generic"
+        "deepseek | coarena | generic"
     }
 }
 
@@ -612,266 +621,6 @@ fn 正規化相容回覆(原始: Vec<u8>, 名稱: &str) -> 結局<Vec<u8>> {
 }
 
 // ==================================================================
-// 格式一：OpenRouter（雲端 · OpenAI 相容 + Bearer + 來源標頭）
-// ==================================================================
-
-pub struct OpenRouter {
-    端點: String,
-    模型: String,
-    金鑰: String,
-    工具: 工具設定,
-}
-
-impl 後端適配器 for OpenRouter {
-    fn 種類(&self) -> 後端種類 { 後端種類::OpenRouter }
-    fn 名稱(&self) -> &'static str {
-        "OpenRouter"
-    }
-    fn 格式(&self) -> &'static str {
-        "OpenAI 相容 · 雲端 Bearer + 來源標頭"
-    }
-    fn 端點(&self) -> &str {
-        &self.端點
-    }
-    fn 模型(&self) -> &str {
-        &self.模型
-    }
-    fn 改模型(&mut self, 模型: String) {
-        self.模型 = 模型;
-        self.工具.探測結果 = None;
-    }
-    fn 標頭(&self) -> 結局<Vec<(&'static str, String)>> {
-        if self.金鑰.is_empty() {
-            return Err("OpenRouter 需要在 config.json 填入 openrouter.api_key，或設 OPENROUTER_API_KEY".into());
-        }
-        Ok(vec![
-            ("Content-Type", "application/json".to_string()),
-            ("Authorization", format!("Bearer {}", self.金鑰)),
-            (
-                "HTTP-Referer",
-                設定值("openrouter", "referer", "OPENROUTER_REFERER", "https://localhost/coding_tools"),
-            ),
-            (
-                "X-Title",
-                設定值("openrouter", "title", "OPENROUTER_TITLE", "coding_tools"),
-            ),
-        ])
-    }
-    fn 工具設定(&self) -> &工具設定 {
-        &self.工具
-    }
-    fn 工具設定可變(&mut self) -> &mut 工具設定 {
-        &mut self.工具
-    }
-    fn 能力探測(&self) -> Option<(String, Value)> {
-        // OpenRouter 沒有輕量的單模型能力查詢；用保守值 true，必要時手動 off
-        None
-    }
-    fn 編碼請求(&self, 請求: &對話請求<'_>) -> 結局<Vec<u8>> {
-        let mut 體: Value = serde_json::to_value(請求)?;
-        if let Some(供應商) = 全域設定()
-            .pointer("/openrouter/provider")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| env::var("OPENROUTER_PROVIDER").ok())
-        {
-            體["provider"] = json!({ "order": [供應商], "allow_fallbacks": true });
-        }
-        Ok(serde_json::to_vec(&體)?)
-    }
-    fn 正規化響應(&self, 原始: Vec<u8>) -> 結局<Vec<u8>> {
-        正規化相容回覆(原始, self.名稱())
-    }
-}
-
-// ==================================================================
-// 格式二：Ollama（本地 · /v1 相容 或 /api/chat 原生）
-// ==================================================================
-
-pub struct Ollama {
-    主機: String,
-    端點: String,
-    模型: String,
-    原生: bool,
-    工具: 工具設定,
-}
-
-impl 後端適配器 for Ollama {
-    fn 種類(&self) -> 後端種類 { 後端種類::Ollama }
-    fn 名稱(&self) -> &'static str {
-        "Ollama (本地)"
-    }
-    fn 格式(&self) -> &'static str {
-        if self.原生 {
-            "Ollama 原生 /api/chat"
-        } else {
-            "OpenAI 相容 /v1/chat/completions"
-        }
-    }
-    fn 端點(&self) -> &str {
-        &self.端點
-    }
-    fn 模型(&self) -> &str {
-        &self.模型
-    }
-    fn 改模型(&mut self, 模型: String) {
-        self.模型 = 模型;
-        self.工具.探測結果 = None;
-    }
-    fn 標頭(&self) -> 結局<Vec<(&'static str, String)>> {
-        Ok(vec![
-            ("Content-Type", "application/json".to_string()),
-            ("Authorization", "Bearer ollama".to_string()),
-        ])
-    }
-    fn 工具設定(&self) -> &工具設定 {
-        &self.工具
-    }
-    fn 工具設定可變(&mut self) -> &mut 工具設定 {
-        &mut self.工具
-    }
-    fn 能力探測(&self) -> Option<(String, Value)> {
-        // /api/show 回覆含 capabilities: ["completion", "tools", ...]
-        Some((
-            format!("{}/api/show", self.主機),
-            json!({ "model": self.模型 }),
-        ))
-    }
-    fn 編碼請求(&self, 請求: &對話請求<'_>) -> 結局<Vec<u8>> {
-        if !self.原生 {
-            return Ok(serde_json::to_vec(請求)?);
-        }
-
-        // /api/chat 與 /v1 的差異：預設串流、工具回覆用 tool_name 而非 tool_call_id
-        let mut 體: Value = serde_json::to_value(請求)?;
-        體["stream"] = json!(false);
-        if let Some(訊息組) = 體.get_mut("messages").and_then(Value::as_array_mut) {
-            for 訊息 in 訊息組.iter_mut() {
-                // 多模態：/api/chat 不吃 image_url 陣列，要拆成 content(字串) + images(純 base64)
-                if let Some(片段組) = 訊息.get("content").and_then(Value::as_array) {
-                    let mut 文字 = String::new();
-                    let mut 圖組: Vec<Value> = Vec::new();
-                    for 片段 in 片段組 {
-                        match 片段.get("type").and_then(Value::as_str) {
-                            Some("text") => 文字.push_str(
-                                片段.get("text").and_then(Value::as_str).unwrap_or(""),
-                            ),
-                            Some("image_url") => {
-                                if let Some(網址) =
-                                    片段.pointer("/image_url/url").and_then(Value::as_str)
-                                {
-                                    // data:image/png;base64,AAAA → AAAA
-                                    let 純 = 網址.split_once(',').map(|(_, b)| b).unwrap_or(網址);
-                                    圖組.push(Value::String(純.to_string()));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    訊息["content"] = Value::String(文字);
-                    if !圖組.is_empty() {
-                        訊息["images"] = Value::Array(圖組);
-                    }
-                }
-                if 訊息.get("role").and_then(Value::as_str) == Some("tool") {
-                    let 工具名 = 訊息
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if let Some(物件) = 訊息.as_object_mut() {
-                        物件.remove("tool_call_id");
-                    }
-                    訊息["tool_name"] = Value::String(工具名);
-                }
-            }
-        }
-        Ok(serde_json::to_vec(&體)?)
-    }
-    fn 正規化響應(&self, 原始: Vec<u8>) -> 結局<Vec<u8>> {
-        if !self.原生 {
-            return 正規化相容回覆(原始, self.名稱());
-        }
-
-        // Ollama 原生：{ message: {...}, done: true } → { choices: [{ message: {...} }] }
-        let 根: Value = serde_json::from_slice(&原始)?;
-        if let Some(錯) = 根.get("error") {
-            return Err(format!("[Ollama] {}", 錯).into());
-        }
-        let 原訊息 = 根
-            .get("message")
-            .cloned()
-            .unwrap_or(json!({ "role": "assistant", "content": "" }));
-        let (mut 訊息, _) = 正規化訊息(原訊息);
-
-        // 原生格式不提供 tool_call id，改用函式名當 id，讓上面的 tool_name 能對回去
-        if let Some(工具組) = 訊息.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            for 工具 in 工具組.iter_mut() {
-                let 名 = 工具
-                    .pointer("/function/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                工具["id"] = Value::String(名);
-            }
-        }
-
-        Ok(serde_json::to_vec(&json!({
-            "choices": [{ "message": 訊息 }]
-        }))?)
-    }
-}
-
-// ==================================================================
-// 格式三：LM Studio（本地 · OpenAI 相容、免金鑰）
-// ==================================================================
-
-pub struct LMStudio {
-    端點: String,
-    模型: String,
-    工具: 工具設定,
-}
-
-impl 後端適配器 for LMStudio {
-    fn 種類(&self) -> 後端種類 { 後端種類::LMStudio }
-    fn 名稱(&self) -> &'static str {
-        "LM Studio (本地)"
-    }
-    fn 格式(&self) -> &'static str {
-        "OpenAI 相容 · 本地免金鑰"
-    }
-    fn 端點(&self) -> &str {
-        &self.端點
-    }
-    fn 模型(&self) -> &str {
-        &self.模型
-    }
-    fn 改模型(&mut self, 模型: String) {
-        self.模型 = 模型;
-        self.工具.探測結果 = None;
-    }
-    fn 標頭(&self) -> 結局<Vec<(&'static str, String)>> {
-        Ok(vec![
-            ("Content-Type", "application/json".to_string()),
-            ("Authorization", "Bearer lm-studio".to_string()),
-        ])
-    }
-    fn 工具設定(&self) -> &工具設定 {
-        &self.工具
-    }
-    fn 工具設定可變(&mut self) -> &mut 工具設定 {
-        &mut self.工具
-    }
-    fn 能力探測(&self) -> Option<(String, Value)> {
-        // LM Studio 的 /v1/models 只回模型 id，不含能力標記；用保守值 + 手動開關
-        None
-    }
-    fn 正規化響應(&self, 原始: Vec<u8>) -> 結局<Vec<u8>> {
-        正規化相容回覆(原始, self.名稱())
-    }
-}
-
-// ==================================================================
 // DeepSeek — OpenAI 相容 + 服務端工具（網頁搜索）
 // ==================================================================
 
@@ -920,14 +669,10 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 pub fn 建立工具清單(種類: 後端種類) -> Vec<Value> {
     // 描述要反映「當下」的執行環境與逾時值，否則模型會誤以為一定有容器隔離、
     // 或以為裝好的套件下次還在。這些都是實際踩過的坑。
-    let (用wsl, 用podman) = 環境狀態();
     let 熔斷秒數 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30");
-    let (環境, 是否容器) = match (用wsl, 用podman) {
-        (true, true) => ("WSL + Podman 容器", true),
-        (false, true) => ("Windows 本機的 Podman 容器", true),
-        (true, false) => ("WSL 內直接執行，沒有容器隔離", false),
-        (false, false) => ("Windows 本機的 Git Bash，沒有容器隔離", false),
-    };
+    let 環境 = 當前環境();
+    let 環境 = 環境.名稱();
+    let 是否容器 = 當前環境().有容器();
     let 狀態說明 = if 是否容器 {
         "每次呼叫都是全新容器，只有 /app 的內容會保留；安裝的套件、/tmp 的檔案在下次呼叫就消失，要留的成果請寫進 /app。"
     } else {
@@ -1183,21 +928,34 @@ impl 後端適配器 for 通用後端 {
         self.工具.探測結果 = None;
     }
     fn 標頭(&self) -> 結局<Vec<(&'static str, String)>> {
+        let mut 頭 = vec![("Content-Type", "application/json".to_string())];
         if self.金鑰.trim().is_empty() {
-            return Err(format!("{} 尚未設定 API key（config.json 的 providers）", self.顯示名).into());
+            // 本機服務（Ollama、LM Studio、vLLM…）本來就不驗金鑰，別擋；
+            // 雲端供應商沒金鑰一定 401，先在這裡給看得懂的訊息。
+            let 本機 = self.端點.contains("localhost")
+                || self.端點.contains("127.0.0.1")
+                || self.端點.contains("0.0.0.0")
+                || self.端點.contains("[::1]");
+            if !本機 {
+                return Err(format!("{} 尚未設定 API key（config.json 的 providers）", self.顯示名).into());
+            }
+            return Ok(頭);
         }
-        Ok(vec![
-            ("Content-Type", "application/json".to_string()),
-            ("Authorization", format!("Bearer {}", self.金鑰)),
-        ])
+        頭.push(("Authorization", format!("Bearer {}", self.金鑰)));
+        Ok(頭)
     }
     fn 工具設定(&self) -> &工具設定 { &self.工具 }
     fn 工具設定可變(&mut self) -> &mut 工具設定 { &mut self.工具 }
     fn 能力探測(&self) -> Option<(String, Value)> {
-        Some((
-            format!("{}/models", self.端點.trim_end_matches("/chat/completions")),
-            json!({}),
-        ))
+        // 相容 API 沒有統一的能力查詢端點：`/models` 只列模型（而且多半只吃 GET），
+        // 硬探只會拿到 405 並印一堆警告。這裡直接不探測，一律用保守值（送出 tools），
+        // 模型不支援時再把工具切 off。
+        None
+    }
+    fn 正規化響應(&self, 原始: Vec<u8>) -> 結局<Vec<u8>> {
+        // 各家相容 API 的細節不一致：content 可能是字串或 [{type:"text",text:…}] 陣列、
+        // 錯誤欄位位置也不同。不統一成正規形狀，Message 的反序列化會直接失敗。
+        正規化相容回覆(原始, &self.顯示名)
     }
 }
 
@@ -1275,46 +1033,6 @@ pub fn 通用供應商清單() -> Vec<String> {
 
 pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>> {
     match 種類 {
-        後端種類::OpenRouter => {
-            let 基底 = 修剪尾斜線(&設定值(
-                "openrouter",
-                "base_url",
-                "OPENROUTER_BASE_URL",
-                "https://openrouter.ai/api/v1",
-            ));
-            let 金鑰 = 設定值("openrouter", "api_key", "OPENROUTER_API_KEY", "");
-            Ok(Box::new(OpenRouter {
-                端點: format!("{}/chat/completions", 基底),
-                模型: 設定值("openrouter", "model", "OPENROUTER_MODEL", "openai/gpt-4o-mini"),
-                金鑰,
-                工具: 工具設定::新建(讀取策略("openrouter", "OPENROUTER_TOOLS"), true),
-            }))
-        }
-        後端種類::Ollama => {
-            let 主機 = 修剪尾斜線(&設定值("ollama", "host", "OLLAMA_HOST", "http://localhost:11434"));
-            let 原生 = 設定布林("ollama", "native", "OLLAMA_NATIVE", false);
-            let 端點 = if 原生 {
-                format!("{}/api/chat", 主機)
-            } else {
-                format!("{}/v1/chat/completions", 主機)
-            };
-            Ok(Box::new(Ollama {
-                主機,
-                端點,
-                模型: 設定值("ollama", "model", "OLLAMA_MODEL", "qwen2.5vl:7b"),
-                原生,
-                // 探測失敗時保守不送，避免 Ollama 回 400 does not support tools
-                工具: 工具設定::新建(讀取策略("ollama", "OLLAMA_TOOLS"), false),
-            }))
-        }
-        後端種類::LMStudio => {
-            let 主機 = 修剪尾斜線(&設定值("lmstudio", "host", "LMSTUDIO_HOST", "http://localhost:1234"));
-            Ok(Box::new(LMStudio {
-                端點: format!("{}/v1/chat/completions", 主機),
-                模型: 設定值("lmstudio", "model", "LMSTUDIO_MODEL", "qwen/qwen3-vl-4b"),
-                工具: 工具設定::新建(讀取策略("lmstudio", "LMSTUDIO_TOOLS"), false),
-            }))
-        }
         後端種類::DeepSeek => {
             let 基底 = 修剪尾斜線(&設定值(
                 "deepseek",
@@ -1345,18 +1063,91 @@ pub fn 建立適配器(種類: 後端種類) -> 結局<Box<dyn 後端適配器>>
             }))
         }
         後端種類::通用 => {
-            // 通用後端可能剛被 GUI 切換過，直接重讀 config.json 避免 OnceLock 快取舊值
-            let 供應商 = std::fs::read_to_string(設定檔位置()).ok().unwrap_or_else(|| {
-            env::var("GENERIC_PROVIDER").ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .and_then(|v| v.get("generic_provider").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default()
-            });
+            // 通用後端可能剛被 GUI 切換過，直接重讀 config.json 避免 OnceLock 快取舊值。
+            // 注意這裡要「解析後取欄位」——曾經誤把整份檔案內容當成供應商名稱，
+            // 結果錯誤訊息裡印出一整份 config.json（含金鑰）。
+            let 最新: Value = std::fs::read_to_string(設定檔位置())
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| 全域設定().clone());
+            let 供應商 = 最新
+                .get("generic_provider")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| env::var("GENERIC_PROVIDER").ok())
+                .unwrap_or_default();
             if 供應商.trim().is_empty() {
                 return Err("通用後端未指定供應商（config.json 的 generic_provider 或 GENERIC_PROVIDER）".into());
             }
             建立通用後端(供應商.trim())
         }
+    }
+}
+
+/// 舊版把 openrouter／ollama／lmstudio 當成獨立後端，各自有頂層設定節點。
+/// 現在它們都走通用後端（providers），啟動時把舊設定搬過去，
+/// 免得升級後使用者發現「後端不見了、金鑰要重填」。
+///
+/// 只補不覆蓋：providers 裡已經有同名供應商就跳過，可重複執行。
+pub fn 遷移舊後端() {
+    let Ok(文字) = std::fs::read_to_string(設定檔位置()) else {
+        return;
+    };
+    let Ok(mut 設定) = serde_json::from_str::<Value>(&文字) else {
+        return;
+    };
+    if !設定.is_object() {
+        return;
+    }
+
+    let mut 有變動 = false;
+    // (舊節點, 供應商鍵, 顯示名, 沒有 host/base_url 時的預設)
+    let 對照 = [
+        ("openrouter", "openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+        ("ollama", "ollama", "Ollama", "http://localhost:11434/v1"),
+        ("lmstudio", "lmstudio", "LM Studio", "http://localhost:1234/v1"),
+    ];
+    for (舊節點, 鍵, 顯示名, 預設基底) in 對照 {
+        let Some(舊) = 設定.get(舊節點).cloned() else {
+            continue;
+        };
+        if 設定.pointer(&format!("/providers/{}", 鍵)).is_some() {
+            continue;
+        }
+        let 取 = |k: &str| 舊.get(k).and_then(Value::as_str).map(str::to_string);
+        // 舊的 ollama／lmstudio 用 host，通用的格式要 base_url，補上 /v1
+        let 基底 = 取("base_url").unwrap_or_else(|| {
+            取("host")
+                .map(|h| format!("{}/v1", 修剪尾斜線(&h)))
+                .unwrap_or_else(|| 預設基底.to_string())
+        });
+        if 設定.get("providers").map(|p| !p.is_object()).unwrap_or(true) {
+            設定["providers"] = json!({});
+        }
+        設定["providers"][鍵] = json!({
+            "name": 顯示名,
+            "base_url": 基底,
+            "api_key": 取("api_key").unwrap_or_default(),
+            "model": 取("model").unwrap_or_default(),
+            "tools": "on",
+        });
+        有變動 = true;
+    }
+
+    // backend 還停在舊名字就改寫成 generic，並指定對應供應商
+    if let Some(舊名) = 設定.get("backend").and_then(Value::as_str) {
+        if let Some(鍵) = 後端種類::舊名轉供應商(舊名) {
+            設定["backend"] = json!("generic");
+            設定["generic_provider"] = json!(鍵);
+            有變動 = true;
+        }
+    }
+
+    if 有變動 {
+        let _ = std::fs::write(
+            設定檔位置(),
+            serde_json::to_string_pretty(&設定).unwrap_or_default(),
+        );
     }
 }
 
@@ -1547,13 +1338,7 @@ async fn 抓取網頁(
 /// 環境自我診斷：把「目前模式、各路徑寫法、實際會執行的指令、/app 內容」一次印出來。
 /// 換電腦或換模式出問題時，先跑這個就能看出是哪一段斷掉。
 pub async fn 診斷報告() -> String {
-    let (用wsl, 用podman) = 環境狀態();
-    let 模式 = match (用wsl, 用podman) {
-        (true, true) => "WSL + Podman 容器",
-        (false, true) => "Windows + Podman 容器",
-        (true, false) => "WSL 內直接執行（無容器）",
-        (false, false) => "Windows 本機 Git Bash（無容器）",
-    };
+    let 模式 = 當前環境().名稱();
     let 原始 = 證據路徑現值();
     let 覆寫 = 證據覆寫
         .lock()
@@ -2217,7 +2002,179 @@ fn 容器錯誤提示(_用wsl: bool, 用podman: bool, 錯誤: &str) -> &'static 
     ""
 }
 
+
+// ==================================================================
+// 執行環境：四種模式的差異全部收在這一個 trait 裡
+// ==================================================================
+// 以前 `容器執事` 裡有一個 match (用wsl, 用podman)，`建立工具清單`、
+// `診斷`、錯誤提示又各自再 match 一次。加第五種環境就得改四個地方。
+// 現在每種環境自己回答「我叫什麼、有沒有容器、腳本怎麼跑」，
+// 呼叫端只認 trait。
+
+/// 一次執行的命令規格。
+pub struct 命令規格 {
+    pub 程式: String,
+    pub 參數: Vec<String>,
+    /// 需要補進子行程的環境變數（可攜 bash 的 PATH 就靠這個）
+    pub 額外環境: Vec<(String, String)>,
+    pub 模式名: &'static str,
+}
+
+pub trait 執行環境 {
+    /// 給人看的名稱，會出現在工具描述與診斷報告
+    fn 名稱(&self) -> &'static str;
+    /// 是否有容器隔離
+    fn 有容器(&self) -> bool;
+    /// 這個環境現在能不能用；不能用就回一句看得懂的說明
+    fn 可用(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// 有 podman 可用的環境回傳執行檔，容器執事 會先確保 machine 在跑
+    fn podman程式(&self) -> Option<&'static str> {
+        None
+    }
+    /// 把「容器內視角的腳本」轉成這個環境真正要跑的內容，並決定工作目錄
+    fn 準備腳本(&self, 證據路徑: &str, 腳本: &str) -> (String, Option<String>);
+    /// 組出可 spawn 的命令
+    fn 組命令(&self, 證據路徑: &str, 映像: &str, 可寫: bool, 含限制: bool) -> 命令規格;
+}
+
+fn 資源限制(含限制: bool) -> Vec<String> {
+    if 含限制 {
+        vec!["--memory=512m".into(), "--cpus=1.0".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// ① WSL + Podman（預設，隔離最完整）
+struct Wsl容器;
+
+impl 執行環境 for Wsl容器 {
+    fn 名稱(&self) -> &'static str { "WSL + Podman 容器" }
+    fn 有容器(&self) -> bool { true }
+    fn 準備腳本(&self, _證據路徑: &str, 腳本: &str) -> (String, Option<String>) {
+        // /app 已經掛載好，腳本原樣送進去
+        (腳本.to_string(), None)
+    }
+    fn 組命令(&self, 證據路徑: &str, 映像: &str, 可寫: bool, 含限制: bool) -> 命令規格 {
+        let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+        let 掛載 = format!("{}:/app{}", 轉為wsl路徑(證據路徑), 掛載後綴(可寫));
+        let mut 參數: Vec<String> = vec![
+            "-d".into(), distro, "--".into(),
+            "podman".into(), "run".into(), "--rm".into(), "-i".into(),
+        ];
+        參數.extend(資源限制(含限制));
+        參數.extend(vec![
+            "-v".into(), 掛載, "-w".into(), "/app".into(),
+            映像.into(), "bash".into(), "-s".into(),
+        ]);
+        命令規格 {
+            程式: "wsl.exe".into(), 參數, 額外環境: Vec::new(),
+            模式名: "WSL + Podman 沙箱",
+        }
+    }
+}
+
+/// ② Windows + Podman（用 exe 旁的可攜版或 PATH 上的 podman）
+struct Win容器;
+
+impl 執行環境 for Win容器 {
+    fn 名稱(&self) -> &'static str { "Windows + Podman 容器" }
+    fn 有容器(&self) -> bool { true }
+    fn podman程式(&self) -> Option<&'static str> { 找podman() }
+    fn 準備腳本(&self, _證據路徑: &str, 腳本: &str) -> (String, Option<String>) {
+        (腳本.to_string(), None)
+    }
+    fn 組命令(&self, 證據路徑: &str, 映像: &str, 可寫: bool, 含限制: bool) -> 命令規格 {
+        // Podman 以 ':' 切分掛載來源與目標，磁碟符的冒號必須靠正斜線路徑才不會被誤判
+        let 來源 = 轉為windows路徑(證據路徑);
+        let 掛載 = format!("{}:/app{}", 來源, 掛載後綴(可寫));
+        let mut 參數: Vec<String> = vec!["run".into(), "--rm".into(), "-i".into()];
+        參數.extend(資源限制(含限制));
+        參數.extend(vec![
+            "-v".into(), 掛載, "-w".into(), "/app".into(),
+            映像.into(), "bash".into(), "-s".into(),
+        ]);
+        命令規格 {
+            程式: 找podman().unwrap_or("podman").to_string(),
+            參數, 額外環境: Vec::new(),
+            模式名: "Windows + Podman 沙箱",
+        }
+    }
+}
+
+/// ③ WSL 無容器：在 WSL 內直接跑，沒有隔離
+struct Wsl裸機;
+
+impl 執行環境 for Wsl裸機 {
+    fn 名稱(&self) -> &'static str { "WSL 本機（無沙箱）" }
+    fn 有容器(&self) -> bool { false }
+    fn 準備腳本(&self, 證據路徑: &str, 腳本: &str) -> (String, Option<String>) {
+        // wsl.exe 的 current_dir 不會作用到 WSL 內部，只能自己 cd
+        let 根 = 轉為wsl路徑(證據路徑);
+        (format!("cd '{}' && {}", 根, 取代掛載點(腳本, &根)), None)
+    }
+    fn 組命令(&self, _證據路徑: &str, _映像: &str, _可寫: bool, _含限制: bool) -> 命令規格 {
+        let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+        命令規格 {
+            程式: "wsl.exe".into(),
+            參數: vec!["-d".into(), distro, "--".into(), "bash".into(), "-s".into()],
+            額外環境: Vec::new(),
+            模式名: "WSL 本機（無沙箱）",
+        }
+    }
+}
+
+/// ④ Windows 無容器：靠 Git Bash（優先 exe 旁的可攜版）
+struct WinBash;
+
+impl 執行環境 for WinBash {
+    fn 名稱(&self) -> &'static str { "Windows 本機（Git Bash，無沙箱）" }
+    fn 有容器(&self) -> bool { false }
+    fn 可用(&self) -> Result<(), String> {
+        if 找bash().is_some() {
+            return Ok(());
+        }
+        Err("[錯誤] Windows 無 Podman 模式需要 bash（工具指令為 bash 語法，cmd 無法執行）。\n\
+             發行包若附了 gitbash\\ 就在 exe 同層，確認它沒被搬走；\
+             或安裝 Git for Windows、設環境變數 GIT_BASH 指向 bash.exe；\
+             也可以切換為 WSL 模式。"
+            .to_string())
+    }
+    fn 準備腳本(&self, 證據路徑: &str, 腳本: &str) -> (String, Option<String>) {
+        let 根 = 轉為gitbash路徑(證據路徑);
+        (取代掛載點(腳本, &根), Some(轉為windows路徑(證據路徑)))
+    }
+    fn 組命令(&self, _證據路徑: &str, _映像: &str, _可寫: bool, _含限制: bool) -> 命令規格 {
+        // 可攜版 bash 用 `bash -s` 非互動啟動時不讀 /etc/profile，PATH 完全靠繼承；
+        // 不補它自己的 usr\bin，ls／cat／grep 會全部找不到。
+        let mut 額外環境 = Vec::new();
+        if let Some(目錄) = bash所在目錄() {
+            let 既有 = std::env::var("PATH").unwrap_or_default();
+            額外環境.push(("PATH".to_string(), format!("{};{}", 目錄, 既有)));
+        }
+        命令規格 {
+            程式: 找bash().unwrap_or("bash").to_string(),
+            參數: vec!["-s".into()],
+            額外環境,
+            模式名: "Windows 本機（Git Bash，無沙箱）",
+        }
+    }
+}
+
+/// 依目前設定挑一個環境實作
+pub fn 當前環境() -> Box<dyn 執行環境> {
+    match 環境狀態() {
+        (true, true) => Box::new(Wsl容器),
+        (false, true) => Box::new(Win容器),
+        (true, false) => Box::new(Wsl裸機),
+        (false, false) => Box::new(WinBash),
+    }
+}
+
 async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, 可寫: bool) -> String {
+    let 環境 = 當前環境();
     let (用wsl, 用podman) = 環境狀態();
     // 先確認工作目錄真的存在。否則 podman／wsl 只會丟一句模糊的
     // "No such file or directory"，看不出是路徑設錯還是環境壞掉。
@@ -2228,95 +2185,21 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
         }
         return 錯誤;
     }
-    let 後綴 = 掛載後綴(可寫);
-    let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
-    // Windows + Podman 模式：優先用 exe 旁的可攜版，並確認 machine 在執行中
-    let podman程式 = if !用wsl && 用podman { 找podman() } else { None };
-    if let Some(程式) = podman程式 {
+    if let Err(訊息) = 環境.可用() {
+        容器失敗次數.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut 最近) = 最近容器狀態.lock() {
+            *最近 = "啟動失敗（環境不可用）".to_string();
+        }
+        return 訊息;
+    }
+    // Windows + Podman：優先用 exe 旁的可攜版，並確認 machine 在執行中
+    if let Some(程式) = 環境.podman程式() {
         確保podman執行中(程式).await;
     }
     // 腳本一律走 stdin（bash -s），不再當命令列參數傳：
     // Windows 命令列上限 32767 字元，寫大檔案時內容塞進去會被截斷，
     // 症狀就是 bash 收到殘缺腳本、報 "unexpected EOF while looking for matching '".
-    let (腳本, 起始目錄) = match (用wsl, 用podman) {
-        // 容器模式：/app 已掛載，直接用原腳本
-        (true, true) | (false, true) => (容器內指令.to_string(), None),
-        // WSL 無容器：wsl.exe 的 current_dir 不會作用到 WSL 內部，故用 cd
-        (true, false) => {
-            let 根 = 轉為wsl路徑(證據路徑);
-            (format!("cd '{}' && {}", 根, 取代掛載點(容器內指令, &根)), None)
-        }
-        // Windows 無容器：Git Bash 吃 Windows 路徑，直接設定工作目錄最穩
-        (false, false) => {
-            let 根 = 轉為gitbash路徑(證據路徑);
-            (取代掛載點(容器內指令, &根), Some(轉為windows路徑(證據路徑)))
-        }
-    };
-
-    // 學校環境（Windows、無 Podman）靠 Git Bash 執行；找不到就直接說明，不要送出必定失敗的 cmd
-    let git_bash = if !用wsl && !用podman { 找bash() } else { None };
-    if !用wsl && !用podman && git_bash.is_none() {
-        容器失敗次數.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut 最近) = 最近容器狀態.lock() {
-            *最近 = "啟動失敗（找不到 Git Bash）".to_string();
-        }
-        return "[錯誤] Windows 無 Podman 模式需要 Git Bash（工具指令為 bash 語法，cmd 無法執行）。\n\
-                請安裝 Git for Windows，或設定環境變數 GIT_BASH 指向 bash.exe；\
-                也可以切換為 WSL 模式。"
-            .to_string();
-    }
-
-    // 資源限制在部分環境（WSL 無 systemd user session）會讓 podman 直接失敗，
-    // 因此參數組裝做成可關閉限制的閉包，必要時退讓重試。
-    let 組參數 = |含限制: bool| -> (String, Vec<String>, &'static str) {
-        let 限制: Vec<String> = if 含限制 {
-            vec!["--memory=512m".into(), "--cpus=1.0".into()]
-        } else {
-            Vec::new()
-        };
-        match (用wsl, 用podman) {
-            // ① WSL + Podman（原預設，最安全）
-            (true, true) => {
-                let 掛載 = format!("{}:/app{}", 轉為wsl路徑(證據路徑), 後綴);
-                let mut 參數: Vec<String> = vec![
-                    "-d".into(), distro.clone(), "--".into(),
-                    "podman".into(), "run".into(), "--rm".into(), "-i".into(),
-                ];
-                參數.extend(限制);
-                參數.extend(vec![
-                    "-v".into(), 掛載, "-w".into(), "/app".into(),
-                    映像.into(), "bash".into(), "-s".into(),
-                ]);
-                ("wsl.exe".to_string(), 參數, "WSL + Podman 沙箱")
-            }
-            // ② Windows + Podman（Windows 本機裝了 Podman）
-            (false, true) => {
-                // Podman 以 ':' 切分掛載來源與目標，磁碟符的冒號必須靠正斜線路徑才不會被誤判
-                let 來源 = 轉為windows路徑(證據路徑);
-                let 執行程式 = podman程式.unwrap_or("podman").to_string();
-                let 掛載 = format!("{}:/app{}", 來源, 後綴);
-                let mut 參數: Vec<String> = vec!["run".into(), "--rm".into(), "-i".into()];
-                參數.extend(限制);
-                參數.extend(vec![
-                    "-v".into(), 掛載, "-w".into(), "/app".into(),
-                    映像.into(), "bash".into(), "-s".into(),
-                ]);
-                (執行程式, 參數, "Windows + Podman 沙箱")
-            }
-            // ③ WSL + 無 Podman（在 WSL shell 直接執行，無容器隔離）
-            (true, false) => (
-                "wsl.exe".to_string(),
-                vec!["-d".into(), distro.clone(), "--".into(), "bash".into(), "-s".into()],
-                "WSL 本機（無沙箱）",
-            ),
-            // ④ Windows + 無 Podman（學校環境：以 Git Bash 在 Windows 本機直接執行）
-            (false, false) => (
-                git_bash.unwrap_or("bash").to_string(),
-                vec!["-s".into()],
-                "Windows 本機（Git Bash，無沙箱）",
-            ),
-        }
-    };
+    let (腳本, 起始目錄) = 環境.準備腳本(證據路徑, 容器內指令);
 
     let 熔斷秒數: u64 = 設定值("container", "timeout_secs", "CONTAINER_TIMEOUT_SECS", "30")
         .parse().unwrap_or(30);
@@ -2324,7 +2207,8 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
     // 已經確定這個環境不支援 cgroup 時，就別再帶限制去撞一次失敗的啟動
     let mut 退讓 = !CGROUP可用.load(Ordering::Relaxed);
     loop {
-        let (程式, 參數, 模式名) = 組參數(!退讓);
+        let 規格 = 環境.組命令(證據路徑, 映像, 可寫, !退讓);
+        let 模式名 = 規格.模式名;
         if let Ok(mut 最近) = 最近容器狀態.lock() {
             *最近 = if 退讓 {
                 format!("執行中（{}，已停用資源限制）", 模式名)
@@ -2332,19 +2216,14 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
                 format!("執行中（{}）", 模式名)
             };
         }
-        let mut 命令 = tokio::process::Command::new(&程式);
+        let mut 命令 = tokio::process::Command::new(&規格.程式);
         命令
-            .args(&參數)
+            .args(&規格.參數)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // 可攜版 bash 用 `bash -s` 非互動啟動時不會讀 /etc/profile，
-        // PATH 完全靠繼承；不補上它自己的 usr\bin，ls／cat／grep 會全部找不到。
-        if !用wsl && !用podman {
-            if let Some(目錄) = bash所在目錄() {
-                let 既有 = std::env::var("PATH").unwrap_or_default();
-                命令.env("PATH", format!("{};{}", 目錄, 既有));
-            }
+        for (鍵, 值) in &規格.額外環境 {
+            命令.env(鍵, 值);
         }
         if let Some(目錄) = 起始目錄.as_ref() {
             命令.current_dir(目錄);
@@ -2563,30 +2442,6 @@ mod 測試 {
         assert_eq!(展開路徑("%不存在的變數%/x"), "%不存在的變數%/x");
     }
 
-    fn 建原生適配器() -> Ollama {
-        Ollama {
-            主機: "http://localhost:11434".to_string(),
-            端點: "http://localhost:11434/api/chat".to_string(),
-            模型: "qwen2.5vl:7b".to_string(),
-            原生: true,
-            工具: 工具設定::新建(工具策略::關閉, false),
-        }
-    }
-
-    #[test]
-    fn 各後端端點與格式各不相同() {
-        let 清單 = [
-            (後端種類::OpenRouter, "https://openrouter.ai/api/v1/chat/completions"),
-            (後端種類::Ollama, "http://localhost:11434/v1/chat/completions"),
-            (後端種類::LMStudio, "http://localhost:1234/v1/chat/completions"),
-        ];
-        for (種類, 預期端點) in 清單 {
-            let a = 建立適配器(種類).unwrap();
-            assert_eq!(a.端點(), 預期端點);
-            assert!(!a.格式().is_empty());
-        }
-    }
-
     // ---- 工具能力 ----
 
     #[test]
@@ -2611,14 +2466,6 @@ mod 測試 {
 
         let 雲端 = 工具設定::新建(工具策略::自動, true);
         assert!(雲端.送出()); // OpenRouter 保守 true
-    }
-
-    #[test]
-    fn ollama探測端點指向api_show並帶目前模型() {
-        let a = 建原生適配器();
-        let (網址, 體) = a.能力探測().unwrap();
-        assert_eq!(網址, "http://localhost:11434/api/show");
-        assert_eq!(體["model"], "qwen2.5vl:7b");
     }
 
     #[test]
@@ -2658,43 +2505,19 @@ mod 測試 {
 
     // ---- 原有格式正規化 ----
 
-    #[test]
-    fn ollama原生回覆轉成統一choices格式() {
-        let 原始 = serde_json::to_vec(&json!({
-            "model": "qwen2.5vl:7b",
-            "message": {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "function": {
-                        "name": "行沙箱代碼",
-                        "arguments": { "語言": "python", "代碼": "print(1)" }
-                    }
-                }]
-            },
-            "done": true
-        }))
-        .unwrap();
-
-        let 結果 = 建原生適配器().正規化響應(原始).unwrap();
-        let v: Value = serde_json::from_slice(&結果).unwrap();
-        let 訊息 = &v["choices"][0]["message"];
-        assert_eq!(訊息["tool_calls"][0]["id"], "行沙箱代碼");
-        assert_eq!(訊息["tool_calls"][0]["type"], "function");
-        let 參數 = 訊息["tool_calls"][0]["function"]["arguments"]
-            .as_str()
-            .unwrap();
-        assert_eq!(serde_json::from_str::<Value>(參數).unwrap()["語言"], "python");
+    fn 建通用適配器() -> 通用後端 {
+        通用後端 {
+            顯示名: "測試供應商".to_string(),
+            端點: "https://example.com/v1/chat/completions".to_string(),
+            模型: "test-model".to_string(),
+            金鑰: "test-key".to_string(),
+            工具: 工具設定::新建(工具策略::開啟, true),
+        }
     }
 
     #[test]
-    fn openrouter多模態內容陣列轉純文字() {
-        let a = OpenRouter {
-            端點: "https://openrouter.ai/api/v1/chat/completions".to_string(),
-            模型: "openai/gpt-4o-mini".to_string(),
-            金鑰: "test-key".to_string(),
-            工具: 工具設定::新建(工具策略::開啟, true),
-        };
+    fn 通用後端把多模態內容陣列轉純文字() {
+        let a = 建通用適配器();
         let 原始 = serde_json::to_vec(&json!({
             "choices": [{
                 "message": {
@@ -2715,48 +2538,13 @@ mod 測試 {
 
     #[test]
     fn 相容格式無差異時傳回原始位元組() {
-        let a = LMStudio {
-            端點: "http://localhost:1234/v1/chat/completions".to_string(),
-            模型: "local-model".to_string(),
-            工具: 工具設定::新建(工具策略::關閉, false),
-        };
+        let a = 建通用適配器();
         let 原始 = r#"{"choices":[{"message":{"role":"assistant","content":"安安"}}]}"#
             .as_bytes()
             .to_vec();
         let 指標 = 原始.as_ptr();
         let 結果 = a.正規化響應(原始).unwrap();
         assert_eq!(結果.as_ptr(), 指標);
-    }
-
-    #[test]
-    fn ollama原生請求關閉串流並改用tool_name() {
-        let 訊息集 = vec![
-            Message {
-                role: Cow::Borrowed("assistant"),
-                content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                圖片: Vec::new(),
-            },
-            Message {
-                role: Cow::Borrowed("tool"),
-                content: Some(Cow::Borrowed("執行成功")),
-                tool_calls: None,
-                tool_call_id: Some("行沙箱代碼".to_string()),
-                圖片: Vec::new(),
-            },
-        ];
-        let 請求 = 對話請求 {
-            model: Cow::Borrowed("qwen2.5vl:7b"),
-            messages: &訊息集,
-            tools: None,
-        };
-
-        let 體 = 建原生適配器().編碼請求(&請求).unwrap();
-        let v: Value = serde_json::from_slice(&體).unwrap();
-        assert_eq!(v["stream"], false);
-        assert_eq!(v["messages"][1]["tool_name"], "行沙箱代碼");
-        assert!(v["messages"][1].get("tool_call_id").is_none());
     }
 
     #[test]
@@ -2782,25 +2570,6 @@ mod 測試 {
             v["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AAA"
         );
-    }
-
-    #[test]
-    fn ollama原生把圖片拆成images欄位() {
-        let 訊息集 = vec![Message::帶圖(
-            "user",
-            "看圖",
-            vec!["data:image/jpeg;base64,ZZZ".to_string()],
-        )];
-        let 請求 = 對話請求 {
-            model: Cow::Borrowed("qwen2.5vl:7b"),
-            messages: &訊息集,
-            tools: None,
-        };
-        let 體 = 建原生適配器().編碼請求(&請求).unwrap();
-        let v: Value = serde_json::from_slice(&體).unwrap();
-        // content 必須回到字串，圖走 images 且去掉 data URL 前綴
-        assert_eq!(v["messages"][0]["content"], "看圖");
-        assert_eq!(v["messages"][0]["images"][0], "ZZZ");
     }
 
     #[test]
@@ -2830,14 +2599,24 @@ mod 測試 {
     }
 
     #[test]
-    fn 五種後端端點與工具清單() {
+    fn 三種後端與工具清單() {
         assert_eq!(後端種類::解析("deepseek"), Some(後端種類::DeepSeek));
         assert_eq!(後端種類::解析("ds"), Some(後端種類::DeepSeek));
         assert_eq!(後端種類::解析("coarena"), Some(後端種類::Coarena));
+        assert_eq!(後端種類::解析("generic"), Some(後端種類::通用));
         assert!(後端種類::選單().contains("deepseek"));
+        assert!(!後端種類::選單().contains("ollama"), "舊後端不該再出現在選單");
+
+        // 舊版的獨立後端名稱一律導到通用，實際供應商另外指定
+        for 舊名 in ["openrouter", "ollama", "lmstudio", "lm-studio"] {
+            assert_eq!(後端種類::解析(舊名), Some(後端種類::通用), "{} 應導到通用", 舊名);
+        }
+        assert_eq!(後端種類::舊名轉供應商("ollama"), Some("ollama"));
+        assert_eq!(後端種類::舊名轉供應商("lm-studio"), Some("lmstudio"));
+        assert_eq!(後端種類::舊名轉供應商("deepseek"), None);
 
         // 所有後端都有五個工具：bash / read_file / write_file / web_search / fetch_url
-        for 種類 in [後端種類::OpenRouter, 後端種類::Ollama, 後端種類::LMStudio, 後端種類::DeepSeek, 後端種類::Coarena] {
+        for 種類 in [後端種類::DeepSeek, 後端種類::Coarena, 後端種類::通用] {
             let 工具 = 建立工具清單(種類);
             let 名稱: Vec<&str> = 工具[..5].iter().map(|t| t["function"]["name"].as_str().unwrap_or("")).collect();
             assert_eq!(名稱, vec!["bash", "read_file", "write_file", "web_search", "fetch_url"]);
@@ -2848,7 +2627,7 @@ mod 測試 {
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_web_search"));
         assert!(ds工具.iter().any(|t| t["type"] == "deepseek_read_url"));
         // 其他後端只有五個工具
-        assert_eq!(建立工具清單(後端種類::OpenRouter).len(), 5);
+        assert_eq!(建立工具清單(後端種類::通用).len(), 5);
     }
 
     #[test]

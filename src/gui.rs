@@ -1206,9 +1206,6 @@ impl eframe::App for GuiApp {
                 let mut 切換 = false;
                 egui::ComboBox::from_id_salt("後端選單")
                     .selected_text(match self.選定後端 {
-                        後端種類::Ollama => "ollama".to_string(),
-                        後端種類::LMStudio => "lmstudio".to_string(),
-                        後端種類::OpenRouter => "openrouter".to_string(),
                         後端種類::DeepSeek => "deepseek".to_string(),
                         後端種類::Coarena => "coarena".to_string(),
                         後端種類::通用 => {
@@ -1221,10 +1218,9 @@ impl eframe::App for GuiApp {
                     })
                     .width(130.0)
                     .show_ui(ui, |ui| {
+                        // 這兩個是為本專案調過的專屬後端，直接可用、不必自己填端點
+                        ui.label(egui::RichText::new("推薦").small().strong());
                         for (種類, 文字) in [
-                            (後端種類::Ollama, "ollama"),
-                            (後端種類::LMStudio, "lmstudio"),
-                            (後端種類::OpenRouter, "openrouter"),
                             (後端種類::DeepSeek, "deepseek"),
                             (後端種類::Coarena, "coarena"),
                         ] {

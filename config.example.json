@@ -1,18 +1,6 @@
 {
-  "backend": "coarena",
-  "coarena": {
-    "api_key": "",
-    "base_url": "https://coarena.ai/api/v1",
-    "model": "deepseek-v4-1-flash-1017",
-    "tools": "on"
-  },
-  "container": {
-    "use_podman": true,
-    "use_wsl": true,
-    "image": "",
-    "image_python": "docker.io/library/python:3.12-slim",
-    "image_rust": "docker.io/library/rust:1-slim-bookworm"
-  },
+  "backend": "generic",
+  "generic_provider": "ollama",
   "deepseek": {
     "api_key": "",
     "base_url": "https://api.deepseek.com/v1",
@@ -20,25 +8,10 @@
     "search_url": "https://api.deepseek.com/v1/tools",
     "tools": "on"
   },
-  "evidence_path": "%USERPROFILE%/coding_tools_workspace",
-  "generic_provider": "groq",
-  "lmstudio": {
-    "host": "http://localhost:1234",
-    "model": "qwen/qwen3-vl-4b",
-    "tools": "啟"
-  },
-  "ollama": {
+  "coarena": {
     "api_key": "",
-    "host": "http://localhost:11434",
-    "model": "qwen2.5vl:7b",
-    "native": false,
-    "search_url": "https://ollama.com/api",
-    "tools": "auto"
-  },
-  "openrouter": {
-    "api_key": "",
-    "base_url": "https://openrouter.ai/api/v1",
-    "model": "baidu/ernie-5.5-flash-preview:free",
+    "base_url": "https://coarena.ai/api/v1",
+    "model": "deepseek-v4-1-flash-1017",
     "tools": "on"
   },
   "providers": {
@@ -55,17 +28,46 @@
       "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
       "name": "Together AI",
       "tools": "on"
+    },
+    "ollama": {
+      "name": "Ollama",
+      "base_url": "http://localhost:11434/v1",
+      "api_key": "",
+      "model": "qwen2.5vl:7b",
+      "tools": "on"
+    },
+    "lmstudio": {
+      "name": "LM Studio",
+      "base_url": "http://localhost:1234/v1",
+      "api_key": "",
+      "model": "qwen/qwen3-vl-4b",
+      "tools": "on"
+    },
+    "openrouter": {
+      "name": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "",
+      "model": "baidu/ernie-5.5-flash-preview:free",
+      "tools": "on"
     }
   },
-  "search_provider": "auto",
-  "timeout_secs": 300,
-  "tools": "auto",
-  "persist_sessions": true,
+  "container": {
+    "use_podman": true,
+    "use_wsl": true,
+    "image": "",
+    "image_python": "docker.io/library/python:3.12-slim",
+    "image_rust": "docker.io/library/rust:1-slim-bookworm"
+  },
   "appearance": {
     "bg": "#12141a",
     "panel": "#1b1f27",
     "text": "#e6e8ee",
     "accent": "#4a9eff",
     "shadow": "1"
-  }
+  },
+  "evidence_path": "%USERPROFILE%/coding_tools_workspace",
+  "search_provider": "auto",
+  "timeout_secs": 300,
+  "tools": "auto",
+  "persist_sessions": true
 }

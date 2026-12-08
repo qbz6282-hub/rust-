@@ -6,10 +6,10 @@
 
 ## 核心特性
 
-- **多後端統一適配**：OpenRouter、Ollama、LM Studio、DeepSeek、Coarena，以及任意 OpenAI 相容供應商（只需設定 `base_url` + `api_key` + `model`）
-- **多模態**：Ctrl+V 直接貼上截圖、拖放圖片、系統原生選檔，圖片以 OpenAI 多模態格式送出（Ollama 自動轉成 `images` 欄位）
+- **後端分兩類**：`deepseek`、`coarena` 是為本專案調過的專屬後端（下拉選單標為「推薦」）；其餘全部走通用後端，只要在 `config.json` 的 `providers` 填 `base_url` + `api_key` + `model`，OpenRouter、Ollama、LM Studio、Groq、Together… 都是同一條路
+- **多模態**：Ctrl+V 直接貼上截圖、拖放圖片、系統原生選檔，圖片以 OpenAI 多模態格式送出
 - **五大原子工具**：`bash`、`read_file`、`write_file`、`web_search`、`fetch_url`，模型可自主呼叫並依錯誤回饋多輪自我修正（上限 5 步）
-- **四種執行環境**：WSL+Podman、Windows+Podman、WSL 無容器、Windows 無容器（Git Bash），可在介面一鍵切換，工具描述會同步反映當前環境
+- **四種執行環境**：WSL+Podman、Windows+Podman、WSL 無容器、Windows 無容器（Git Bash），可在介面一鍵切換，工具描述會同步反映當前環境；四種差異收斂在 `執行環境` trait，加第五種不用改動執行流程
 - **三層縱深防禦**：路徑穿越阻斷、高風險指令黑名單、Podman 容器隔離（含 30 秒超時熔斷）
 - **依工具意圖動態掛載**：`read_file` 強制唯讀（`:ro`），寫入類工具才開放寫入
 - **任意磁碟與目錄**：內建目錄瀏覽器，可切換 C:/D: 等任意磁碟及其子目錄，執行期即時生效
@@ -31,7 +31,7 @@
 │         後端適配器 Trait + 各供應商實作       │
 ├──────────────────────────────────────────────┤
 │ 第三層  main.rs + adapter.rs                 │
-│         原子工具 → 容器執事 → Podman 沙箱     │
+│         原子工具 → 容器執事 → 執行環境 trait  │
 └──────────────────────────────────────────────┘
 ```
 
@@ -185,6 +185,13 @@ podman\podman.exe machine rm -f podman-machine-default
 
 複製 `config.example.json` 為 `config.json` 後填入金鑰。`config.json` 已被 `.gitignore` 排除，不會進版控。
 
+### 兩種後端
+
+| 類別 | 有哪些 | 說明 |
+|---|---|---|
+| 專屬後端 | `deepseek`、`coarena` | 端點與預設模型都寫死了，選了就能用；DeepSeek 還多兩個服務端工具（`deepseek_web_search`、`deepseek_read_url`）。GUI 下拉選單標為「推薦」 |
+| 通用後端 | `providers` 裡的任何一個 | 只要 `base_url` + `model`（本機服務可不填 `api_key`）。OpenRouter、Ollama、LM Studio、Groq、Together 都走這條 |
+
 通用供應商範例：
 
 ```json
@@ -194,9 +201,26 @@ podman\podman.exe machine rm -f podman-machine-default
     "base_url": "https://api.groq.com/openai/v1",
     "api_key": "gsk_...",
     "model": "llama-3.3-70b-versatile"
+  },
+  "ollama": {
+    "name": "Ollama",
+    "base_url": "http://localhost:11434/v1",
+    "api_key": "",
+    "model": "qwen2.5vl:7b"
   }
 }
 ```
+
+用哪一個由 `generic_provider` 決定：
+
+```json
+"backend": "generic",
+"generic_provider": "ollama"
+```
+
+> **從舊版升級**：早期 `openrouter`／`ollama`／`lmstudio` 是獨立後端，各自有頂層設定節點。現在啟動時會自動把它們搬進 `providers`（`host` 會補上 `/v1` 變成 `base_url`），並把 `backend` 改成 `generic`，金鑰與模型都保留。指令 `後端 ollama` 也還能用，會自動指定供應商。
+>
+> 代價：Ollama 的原生 `/api/chat` 不再使用（含 `images` 欄位與 `tool_name` 回覆格式），一律走 `/v1` 相容介面。多模態仍可用，只是改用標準的 `image_url`。
 
 ## 多模態
 
@@ -268,7 +292,7 @@ podman build -t quanji-sandbox:latest -f sandbox.Dockerfile .
 
 | 指令 | 說明 |
 |---|---|
-| `後端 <名稱>` | 切換後端 |
+| `後端 <名稱>` | 切換後端（`deepseek`／`coarena`／`generic`；舊的 `ollama`、`openrouter`、`lmstudio` 仍可用，會自動轉成對應供應商） |
 | `供應商 <名稱>` | 切換通用供應商 |
 | `模型 <名稱>` | 覆寫模型 |
 | `工具 on\|off\|auto` | 工具策略 |
