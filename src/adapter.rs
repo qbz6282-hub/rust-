@@ -1584,7 +1584,11 @@ pub async fn 診斷報告() -> String {
     報.push_str(&format!(
         "Git Bash 偵測：{}\n",
         match 找bash() {
-            Some(路) => format!("找到（{}）", 路),
+            Some(路) => format!(
+                "找到（{}）{}",
+                路,
+                if 是可攜bash() { "　← 內建可攜版" } else { "" }
+            ),
             None => "找不到（Windows 無 Podman 模式會無法執行）".to_string(),
         }
     ));
@@ -1987,6 +1991,11 @@ fn 取代掛載點(指令: &str, 根: &str) -> String {
 
 /// 尋找可用的 bash（Git Bash）。學校電腦沒有 WSL／Podman 時，
 /// 工具指令仍是 bash 語法，必須靠 Git Bash 才跑得動。
+/// 找 bash。順序：
+///   1. `GIT_BASH` 環境變數（使用者明確指定，優先尊重）
+///   2. exe 旁的可攜版 `gitbash\usr\bin\bash.exe`（整合包用，下載即用）
+///   3. 系統安裝的 Git for Windows
+///   4. PATH 上的 bash
 fn 找bash() -> Option<&'static str> {
     static 快取: OnceLock<Option<String>> = OnceLock::new();
     快取
@@ -1994,6 +2003,19 @@ fn 找bash() -> Option<&'static str> {
             if let Ok(自訂) = env::var("GIT_BASH") {
                 if std::path::Path::new(&自訂).is_file() {
                     return Some(自訂);
+                }
+            }
+            // 可攜版：exe 同層的 gitbash\ 或 git\
+            if let Ok(執行檔) = std::env::current_exe() {
+                if let Some(目錄) = 執行檔.parent() {
+                    for 子 in ["gitbash", "git"] {
+                        for 位置 in ["usr/bin/bash.exe", "bin/bash.exe"] {
+                            let 候選 = 目錄.join(子).join(位置);
+                            if 候選.is_file() {
+                                return Some(候選.to_string_lossy().to_string());
+                            }
+                        }
+                    }
                 }
             }
             for 候選 in [
@@ -2013,6 +2035,27 @@ fn 找bash() -> Option<&'static str> {
             可用.then(|| "bash".to_string())
         })
         .as_deref()
+}
+
+/// bash 所在目錄。啟動時要把它補進 PATH，否則可攜版找不到同層的 ls／cat／grep
+/// （MSYS2 的 bash 用 `bash -s` 非互動啟動時不會讀 /etc/profile，PATH 完全靠繼承）。
+fn bash所在目錄() -> Option<String> {
+    let 路徑 = 找bash()?;
+    std::path::Path::new(路徑)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// 是否是 exe 旁帶進來的可攜版（診斷報告用）
+fn 是可攜bash() -> bool {
+    match (找bash(), std::env::current_exe()) {
+        (Some(bash), Ok(執行檔)) => match (std::path::Path::new(bash).parent(), 執行檔.parent()) {
+            (Some(b), Some(目錄)) => b.starts_with(目錄),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// 掛載後綴判斷：由工具的「宣告意圖」決定，不猜測指令內容。
@@ -2295,6 +2338,14 @@ async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, �
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // 可攜版 bash 用 `bash -s` 非互動啟動時不會讀 /etc/profile，
+        // PATH 完全靠繼承；不補上它自己的 usr\bin，ls／cat／grep 會全部找不到。
+        if !用wsl && !用podman {
+            if let Some(目錄) = bash所在目錄() {
+                let 既有 = std::env::var("PATH").unwrap_or_default();
+                命令.env("PATH", format!("{};{}", 目錄, 既有));
+            }
+        }
         if let Some(目錄) = 起始目錄.as_ref() {
             命令.current_dir(目錄);
         }

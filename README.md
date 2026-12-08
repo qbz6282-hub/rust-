@@ -82,16 +82,34 @@ cp config.example.json config.json   # 填入 API 金鑰
 | `true` | `true` | WSL + Podman | 需先安裝 WSL2 發行版與 podman |
 | `false` | `true` | Windows + Podman | 使用 Windows 版 podman，會自動啟動 `podman machine` |
 | `true` | `false` | WSL 無容器 | 直接在 WSL 內執行，路徑自動轉為 `/mnt/c/...` |
-| `false` | `false` | Windows 無容器 | 透過 Git Bash 直接執行，檔案讀寫走原生 API |
+| `false` | `false` | Windows 無容器 | 需要 bash：內建 `gitbash\` 或系統的 Git for Windows |
 
 工作目錄 `evidence_path` 支援 `C:/xxx`（Windows 寫法）與 `/mnt/c/xxx`（WSL 寫法），程式會依當前環境自動換算，容器內統一是 `/app`。也支援 `%USERPROFILE%`、`$HOME`、`~` 展開，例如預設值 `%USERPROFILE%/coding_tools_workspace`；目錄不存在時會自動建立。
 
 ### 發行包差異
 
-| 檔案 | 內容 | 適合誰 |
-|---|---|---|
-| `coding_tools-vX.Y.Z-windows-x64.zip` | `coding_tools.exe` + `config.json` + `README.txt` | 已經有 WSL／Podman／Git Bash 的人 |
-| `coding_tools-vX.Y.Z-windows-x64-podman.zip` | 同上，另附可攜版 `podman\` | 不想另外裝 Podman 的人 |
+| 檔案 | 內容 | 解壓後 | 適合誰 |
+|---|---|---|---|
+| `coding_tools-vX.Y.Z-windows-x64.zip` | exe + `config.json` + `README.txt` | 7 MB | 已經有 WSL／Podman／Git Bash 的人 |
+| `coding_tools-vX.Y.Z-windows-x64-podman.zip` | 同上 + 可攜版 `podman\` | 71 MB | 不想另外裝 Podman 的人 |
+| `coding_tools-vX.Y.Z-windows-x64-full.zip` | 同上 + `gitbash\` | 102 MB | **什麼都不想裝，解壓就能跑** |
+
+`gitbash\` 是從 Git for Windows 抽出來的最小執行環境（bash + coreutils + msys2 執行庫），已經去掉 git 本體與 ssh，所以只有 32 MB。
+
+### 內建 Git Bash
+
+整合版會**優先**使用 exe 旁的 `gitbash\usr\bin\bash.exe`，不需要安裝 Git for Windows，也不用改任何環境變數——程式啟動 bash 時會自動把它自己的 `usr\bin` 補進 `PATH`（`bash -s` 是非互動模式，不會讀 `/etc/profile`，不補 PATH 的話 `ls`、`cat`、`grep` 全部找不到）。
+
+優先順序：
+
+1. 環境變數 `GIT_BASH`（想用自己裝的 Git 就設這個）
+2. exe 旁的 `gitbash\` 或 `git\`
+3. 系統的 `C:\Program Files\Git\...`
+4. `PATH` 上的 `bash`
+
+> **只有「Windows 無容器」模式會用到它。** 用 Windows + Podman 時，指令是在容器的 Linux 裡執行，跟 `gitbash\` 完全無關。它存在的意義是：當學校電腦沒開虛擬化、`podman machine` 起不來時，還有一個能用的備援模式。
+
+`gitbash\` 內的 bash 與 coreutils 來自 Git for Windows，授權為 GPLv2／GPLv3，原始碼在 <https://github.com/git-for-windows/git>，`gitbash\LICENSE.txt` 保留了授權全文。
 
 ### 整合版：解壓後怎麼用
 
