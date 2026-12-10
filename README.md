@@ -222,6 +222,19 @@ podman\podman.exe machine rm -f podman-machine-default
 >
 > 代價：Ollama 的原生 `/api/chat` 不再使用（含 `images` 欄位與 `tool_name` 回覆格式），一律走 `/v1` 相容介面。多模態仍可用，只是改用標準的 `image_url`。
 
+## 串流
+
+有些本地推理引擎只實作 SSE，收到非串流請求會直接掛住。把 `config.json` 頂層的 `stream` 設成 `"1"` 就會改用串流：
+
+```json
+"stream": "1",
+"timeout_secs": 300
+```
+
+串流只是**傳輸層的事**：收到的 `data:` 片段會被黏回一般回應的形狀（含工具呼叫的 `arguments` 分片累加），上層的訊息解析與工具執行完全不必知道自己是不是串流來的。所以介面上不會看到「逐字浮現」的效果——要的是相容性，不是打字機動畫。
+
+想用環境變數的話是 `AI_STREAM=1`。
+
 ## 多模態
 
 三種把圖片交給模型的方式，都在圖形介面裡：

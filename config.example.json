@@ -68,6 +68,7 @@
   "evidence_path": "%USERPROFILE%/coding_tools_workspace",
   "search_provider": "auto",
   "timeout_secs": 300,
+  "stream": "0",
   "tools": "auto",
   "persist_sessions": true
 }

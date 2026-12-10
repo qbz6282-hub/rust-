@@ -2376,6 +2376,134 @@ fn 格式化搜索結果(結果陣列: &[Value]) -> String {
 ") }
 }
 
+/// 串流回應的累加器。
+///
+/// 有些伺服器（尤其是只實作 SSE 的本地推理引擎）不支援非串流請求，
+/// 但下游（Message 解析、工具呼叫）只認得「一整包」的回應。
+/// 所以這裡把 delta 一片片黏回一般回應的形狀，讓上層完全不必知道自己是不是串流來的。
+#[derive(Default)]
+struct 串流累加 {
+    內容: String,
+    推理: String,
+    工具: Vec<Value>,
+    結束原因: String,
+    用量: Option<Value>,
+}
+
+impl 串流累加 {
+    /// 吃一行 `data: {...}` 的內容；回傳 true 代表收到 [DONE]
+    fn 吃(&mut self, 資料: &str) -> bool {
+        if 資料.trim() == "[DONE]" {
+            return true;
+        }
+        let Ok(值) = serde_json::from_str::<Value>(資料) else {
+            return false;
+        };
+        if let Some(用量) = 值.get("usage").filter(|u| !u.is_null()) {
+            self.用量 = Some(用量.clone());
+        }
+        let Some(選擇) = 值.pointer("/choices/0") else {
+            return false;
+        };
+        if let Some(因) = 選擇.get("finish_reason").and_then(Value::as_str) {
+            if !因.is_empty() {
+                self.結束原因 = 因.to_string();
+            }
+        }
+        let Some(差) = 選擇.get("delta") else {
+            return false;
+        };
+        if let Some(文) = 差.get("content").and_then(Value::as_str) {
+            self.內容.push_str(文);
+        }
+        // DeepSeek 這類會把思考過程分開送，留著讓上層自己決定要不要顯示
+        if let Some(文) = 差.get("reasoning_content").and_then(Value::as_str) {
+            self.推理.push_str(文);
+        }
+        if let Some(呼叫組) = 差.get("tool_calls").and_then(Value::as_array) {
+            for 呼叫 in 呼叫組 {
+                let 序 = 呼叫.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                while self.工具.len() <= 序 {
+                    self.工具.push(json!({
+                        "id": "", "type": "function",
+                        "function": { "name": "", "arguments": "" }
+                    }));
+                }
+                let 目標 = &mut self.工具[序];
+                if let Some(id) = 呼叫.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        目標["id"] = json!(id);
+                    }
+                }
+                // name 通常只送一次完整值，但少數實作會切片送；相同就別重複疊
+                if let Some(名) = 呼叫.pointer("/function/name").and_then(Value::as_str) {
+                    let 舊 = 目標["function"]["name"].as_str().unwrap_or("").to_string();
+                    if 舊.is_empty() {
+                        目標["function"]["name"] = json!(名);
+                    } else if 名 != 舊 {
+                        目標["function"]["name"] = json!(format!("{}{}", 舊, 名));
+                    }
+                }
+                // arguments 一定是切片累加，這是工具呼叫在串流下最容易出錯的地方
+                if let Some(參) = 呼叫.pointer("/function/arguments").and_then(Value::as_str) {
+                    let 舊 = 目標["function"]["arguments"].as_str().unwrap_or("");
+                    目標["function"]["arguments"] = json!(format!("{}{}", 舊, 參));
+                }
+            }
+        }
+        false
+    }
+
+    fn 組裝(&self) -> Value {
+        let mut 訊息 = json!({ "role": "assistant", "content": self.內容 });
+        if !self.推理.is_empty() {
+            訊息["reasoning_content"] = json!(self.推理);
+        }
+        if !self.工具.is_empty() {
+            訊息["tool_calls"] = json!(self.工具);
+        }
+        let mut 回 = json!({
+            "choices": [{ "message": 訊息, "finish_reason": self.結束原因 }]
+        });
+        if let Some(用量) = &self.用量 {
+            回["usage"] = 用量.clone();
+        }
+        回
+    }
+}
+
+/// 把請求體改成串流模式
+fn 開啟串流(體: Vec<u8>) -> 結局<Vec<u8>> {
+    let mut 根: Value = serde_json::from_slice(&體)?;
+    根["stream"] = json!(true);
+    Ok(serde_json::to_vec(&根)?)
+}
+
+/// 讀完整個 SSE 串流，黏回一般回應的 JSON。
+async fn 收集串流(mut 回應: reqwest::Response) -> 結局<Vec<u8>> {
+    let mut 累加 = 串流累加::default();
+    let mut 緩衝: Vec<u8> = Vec::new();
+    while let Some(塊) = 回應.chunk().await? {
+        緩衝.extend_from_slice(&塊);
+        while let Some(換行) = 緩衝.iter().position(|b| *b == b'\n') {
+            let 行: Vec<u8> = 緩衝.drain(..=換行).collect();
+            let 行 = String::from_utf8_lossy(&行);
+            let 行 = 行.trim();
+            if 行.is_empty() || 行.starts_with(':') {
+                continue;
+            }
+            let Some(資料) = 行.strip_prefix("data:") else {
+                continue;
+            };
+            if 累加.吃(資料.trim()) {
+                return Ok(serde_json::to_vec(&累加.組裝())?);
+            }
+        }
+    }
+    // 沒收到 [DONE] 就斷線：已收到的內容照樣交出去，總比整段丟掉好
+    Ok(serde_json::to_vec(&累加.組裝())?)
+}
+
 /// 所有後端共用的 HTTP 傳輸層；適配器只負責給出端點、標頭與格式翻譯。
 pub async fn 寄柬(
     用戶: &Client,
@@ -2394,6 +2522,11 @@ pub async fn 寄柬(
         濾為純文字請求(體)?
     };
 
+    // 有些本地推理引擎只實作 SSE，非串流會直接掛住。開啟後把 delta 黏回一整包，
+    // 上層看到的形狀完全一樣。
+    let 用串流 = 設定布林("", "stream", "AI_STREAM", false);
+    let 體 = if 用串流 { 開啟串流(體)? } else { 體 };
+
     let mut 柬 = 用戶
         .post(適配器.端點())
         .timeout(Duration::from_secs(逾時秒數))
@@ -2405,10 +2538,8 @@ pub async fn 寄柬(
 
     let 善 = 柬.send().await?;
     let 狀態 = 善.status();
-    // 直接讀取原始位元組流，不做任何 JSON 字串轉換
-    let 原始 = Vec::from(善.bytes().await?);
-
     if !狀態.is_success() {
+        let 原始 = Vec::from(善.bytes().await?);
         return Err(format!(
             "[{}] HTTP {}：{}",
             適配器.名稱(),
@@ -2417,6 +2548,13 @@ pub async fn 寄柬(
         )
         .into());
     }
+
+    // 直接讀取原始位元組流，不做任何 JSON 字串轉換
+    let 原始 = if 用串流 {
+        收集串流(善).await?
+    } else {
+        Vec::from(善.bytes().await?)
+    };
 
     適配器.正規化響應(原始)
 }
@@ -2596,6 +2734,61 @@ mod 測試 {
         設定["壞節點"] = json!(42);
         assert!(!設值進(&mut 設定, "壞節點", "k", "v"));
         assert_eq!(設定["壞節點"], 42);
+    }
+
+    #[test]
+    fn 串流把文字片段黏成一整包() {
+        let mut 累加 = 串流累加::default();
+        for 片 in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":"你"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"好"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"，世界"},"finish_reason":"stop"}]}"#,
+        ] {
+            assert!(!累加.吃(片));
+        }
+        assert!(累加.吃("[DONE]"));
+        let 回 = 累加.組裝();
+        assert_eq!(回["choices"][0]["message"]["content"], "你好，世界");
+        assert_eq!(回["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn 串流的工具參數是分片黏合的() {
+        // 這是串流最容易出錯的地方：arguments 是一片片送來的，黏錯就變成壞 JSON
+        let mut 累加 = 串流累加::default();
+        for 片 in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"comm"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"ls\"}"}}]}}]}"#,
+        ] {
+            累加.吃(片);
+        }
+        let 回 = 累加.組裝();
+        let 呼叫 = &回["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(呼叫["id"], "call_1");
+        assert_eq!(呼叫["function"]["name"], "bash");
+        assert_eq!(呼叫["function"]["arguments"], r#"{"command":"ls"}"#);
+        // 黏出來的必須是合法 JSON
+        let 解析: Value = serde_json::from_str(呼叫["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(解析["command"], "ls");
+    }
+
+    #[test]
+    fn 串流只有工具呼叫沒有文字() {
+        let mut 累加 = 串流累加::default();
+        累加.吃(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{}"}}]}}]}"#);
+        let 回 = 累加.組裝();
+        assert_eq!(回["choices"][0]["message"]["content"], "");
+        assert_eq!(回["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file");
+    }
+
+    #[test]
+    fn 開啟串流只動stream欄位() {
+        let 原 = serde_json::to_vec(&json!({"model":"m","messages":[{"role":"user","content":"hi"}]})).unwrap();
+        let 後: Value = serde_json::from_slice(&開啟串流(原).unwrap()).unwrap();
+        assert_eq!(後["stream"], true);
+        assert_eq!(後["model"], "m");
+        assert_eq!(後["messages"][0]["content"], "hi");
     }
 
     #[test]
