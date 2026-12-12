@@ -681,7 +681,15 @@ pub fn 建立工具清單(種類: 後端種類) -> Vec<Value> {
     let bash描述 = format!(
         "執行 Shell 指令。目前環境：{環境}。工作目錄是 /app（等於使用者指定的資料夾），請直接在 /app 下操作，\
          不要再建立以工作目錄名稱命名的子資料夾。單次執行上限 {熔斷秒數} 秒，逾時會強制終止，長時間工作請拆成多次。\
-         {狀態說明}可用於編譯、執行測試、查看目錄結構；環境可連外網。"
+         {狀態說明}可用於編譯、執行測試、查看目錄結構；環境可連外網。{}",
+        if 有arduino() && !是否容器 {
+            "本機另附 arduino-cli，可直接燒錄 Arduino（Uno 等）板子：先用 `arduino-cli board list` 取得埠號與 FQBN，\
+             再 `arduino-cli compile --fqbn <FQBN> <草稿資料夾>` 編譯、\
+             `arduino-cli upload -p <埠> --fqbn <FQBN> <草稿資料夾>` 上傳。\
+             草稿資料夾要放在工作目錄底下，且資料夾名稱需與 .ino 檔名相同。燒錄需要板子實際插著。"
+        } else {
+            ""
+        }
     );
     let mut 工具集 = vec![
         json!({
@@ -1832,6 +1840,20 @@ fn bash所在目錄() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+/// exe 旁的 `tools\`。目前只放 arduino-cli，之後要加別的命令列工具也放這裡。
+fn 工具目錄() -> Option<std::path::PathBuf> {
+    let 執行檔 = std::env::current_exe().ok()?;
+    let 目錄 = 執行檔.parent()?.join("tools");
+    目錄.is_dir().then_some(目錄)
+}
+
+/// 整合包有沒有附 arduino-cli
+fn 有arduino() -> bool {
+    工具目錄()
+        .map(|d| d.join("arduino-cli.exe").is_file())
+        .unwrap_or(false)
+}
+
 /// 是否是 exe 旁帶進來的可攜版（診斷報告用）
 fn 是可攜bash() -> bool {
     match (找bash(), std::env::current_exe()) {
@@ -2149,10 +2171,19 @@ impl 執行環境 for WinBash {
     fn 組命令(&self, _證據路徑: &str, _映像: &str, _可寫: bool, _含限制: bool) -> 命令規格 {
         // 可攜版 bash 用 `bash -s` 非互動啟動時不讀 /etc/profile，PATH 完全靠繼承；
         // 不補它自己的 usr\bin，ls／cat／grep 會全部找不到。
-        let mut 額外環境 = Vec::new();
+        let mut 路徑們: Vec<String> = Vec::new();
         if let Some(目錄) = bash所在目錄() {
+            路徑們.push(目錄);
+        }
+        // exe 旁的 tools\（目前放 arduino-cli），讓模型直接打 `arduino-cli` 就好
+        if let Some(目錄) = 工具目錄() {
+            路徑們.push(目錄.to_string_lossy().to_string());
+        }
+        let mut 額外環境 = Vec::new();
+        if !路徑們.is_empty() {
             let 既有 = std::env::var("PATH").unwrap_or_default();
-            額外環境.push(("PATH".to_string(), format!("{};{}", 目錄, 既有)));
+            路徑們.push(既有);
+            額外環境.push(("PATH".to_string(), 路徑們.join(";")));
         }
         命令規格 {
             程式: 找bash().unwrap_or("bash").to_string(),
@@ -2171,6 +2202,76 @@ pub fn 當前環境() -> Box<dyn 執行環境> {
         (true, false) => Box::new(Wsl裸機),
         (false, false) => Box::new(WinBash),
     }
+}
+
+// ==================================================================
+// 開機環境自動探測與一鍵安全降級
+// ==================================================================
+
+/// 檢查 WSL 與指定發行版是否可用
+fn wsl可用() -> bool {
+    let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+    let mut cmd = std::process::Command::new("wsl.exe");
+    cmd.args(["-d", &distro, "--", "true"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// 檢查 WSL 內部是否安裝了 podman
+fn wsl內podman可用() -> bool {
+    let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+    let mut cmd = std::process::Command::new("wsl.exe");
+    cmd.args(["-d", &distro, "--", "command", "-v", "podman"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// 開機自動探測：若當前設定的執行環境無法使用，依隔離強度由高到低自動降級。
+/// 回傳 `Some(說明文字)` 代表發生了自動降級（供 CLI/GUI 顯示提示）；`None` 代表原環境正常可用。
+pub fn 自動探測並降級環境() -> Option<String> {
+    let (原wsl, 原podman) = 環境狀態();
+    // 1. 先檢查目前設定的環境是否已經可用，可用就直接放行
+    let 目前可用 = match (原wsl, 原podman) {
+        (true, true) => wsl可用() && wsl內podman可用(),
+        (false, true) => 找podman().is_some(),
+        (true, false) => wsl可用(),
+        (false, false) => 找bash().is_some(),
+    };
+    if 目前可用 {
+        return None;
+    }
+    // 2. 目前設定不可用，依序尋找最佳替代方案
+    let (新wsl, 新podman, 原因) = if wsl可用() && wsl內podman可用() {
+        (true, true, "偵測到 WSL + Podman 可用，已自動切換為完整容器沙箱")
+    } else if 找podman().is_some() {
+        (false, true, "WSL 不可用，已自動降級為 Windows + Podman 容器沙箱")
+    } else if wsl可用() {
+        (true, false, "未偵測到 Podman，已自動降級為 WSL 本機模式")
+    } else if 找bash().is_some() {
+        (false, false, "未偵測到 WSL 與 Podman，已自動降級為 Windows Git Bash 模式")
+    } else {
+        // 連 Git Bash 都沒有時，仍切到 (false, false) 讓 read_file/write_file 原生檔案 API 保持可用
+        (false, false, "警告：未偵測到任何虛擬化或 Bash 環境，僅保留原生檔案讀寫功能")
+    };
+    // 3. 更新記憶體狀態並寫回 config.json，確保後續工具呼叫與 GUI 下拉選單同步
+    設環境(新wsl, 新podman);
+
+    Some(format!(
+        "[環境自適應] {}（原設定：{}+{} → 現用：{}+{}）",
+        原因,
+        if 原wsl { "WSL" } else { "Win" },
+        if 原podman { "Podman" } else { "無沙箱" },
+        if 新wsl { "WSL" } else { "Win" },
+        if 新podman { "Podman" } else { "無沙箱" },
+    ))
 }
 
 async fn 容器執事(證據路徑: &str, 映像: &str, 容器內指令: &str, 可寫: bool) -> String {
@@ -2557,6 +2658,96 @@ pub async fn 寄柬(
     };
 
     適配器.正規化響應(原始)
+}
+static 本機引擎行程: Mutex<Option<tokio::process::Child>> = Mutex::new(None);
+
+/// 判斷端點是否指向本機 8080 埠（只有選用自研本機引擎時才觸發喚醒，不浪費任何待機功耗）
+fn 是本機自研端點(端點: &str) -> bool {
+    (端點.contains("127.0.0.1") || 端點.contains("localhost")) && 端點.contains(":8080")
+}
+
+/// 透過 TCP 探測本機 8080 埠是否已開啟
+async fn 本機引擎已就緒() -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::net::TcpStream::connect("127.0.0.1:8080"),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+/// 若目前適配器指向本機 8080 埠且尚未啟動，則在 WSL2 背景無黑框喚醒 `ling_server`
+pub async fn 確保本機引擎執行中(適配器: &dyn 後端適配器) -> Result<(), String> {
+    if !是本機自研端點(適配器.端點()) {
+        return Ok(());
+    }
+    if 本機引擎已就緒().await {
+        return Ok(());
+    }
+
+    let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+    let 執行檔路徑 = 設定值(
+        "",
+        "local_engine_bin",
+        "LOCAL_ENGINE_BIN",
+        "~/ling_server/target/release/ling_server",
+    );
+
+    let mut 命令 = tokio::process::Command::new("wsl.exe");
+    命令.args(["-d", &distro, "--", "bash", "-c", &執行檔路徑])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    // Windows 專屬：CREATE_NO_WINDOW (0x08000000)，確保背景啟動時完全不彈出黑框終端機
+    #[cfg(target_os = "windows")]
+    {
+        命令.creation_flags(0x08000000);
+    }
+
+    let 子行程 = 命令
+        .spawn()
+        .map_err(|e| format!("無法在 WSL2 啟動本機推論引擎：{}", e))?;
+
+    if let Ok(mut 鎖) = 本機引擎行程.lock() {
+        *鎖 = Some(子行程);
+    }
+
+    // 輪詢等待埠號就緒（最多等 15 秒，預留未來載入 4.5GB 模型權重的時間）
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if 本機引擎已就緒().await {
+            return Ok(());
+        }
+    }
+
+    Err("WSL2 本機推論引擎啟動逾時（15 秒內未監聽 8080 埠）".to_string())
+}
+
+/// 關閉「馭笈」時呼叫：終止背景推論引擎並釋放 RTX 3050 顯存
+pub fn 關閉本機引擎() {
+    let 曾經啟動 = 本機引擎行程
+        .lock()
+        .ok()
+        .and_then(|mut 鎖| 鎖.take())
+        .map(|mut 子行程| {
+            let _ = 子行程.start_kill();
+        })
+        .is_some();
+
+    // 同步通知 WSL2 內部結束殘留的 ling_server 進程，確保 6GB VRAM 徹底歸零
+    if 曾經啟動 {
+        let distro = 設定值("container", "wsl_distro", "PODMAN_WSL_DISTRO", "Ubuntu-22.04");
+        let mut 清理 = std::process::Command::new("wsl.exe");
+        清理.args(["-d", &distro, "--", "pkill", "-f", "ling_server"]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            清理.creation_flags(0x08000000);
+        }
+        let _ = 清理.output();
+    }
 }
 
 #[cfg(test)]
@@ -2957,4 +3148,16 @@ mod 測試 {
         // 日期格式 YYYY-MM-DD
         assert!(內容.chars().filter(|c| *c == '-').count() >= 2);
     }
+        #[test]
+    fn 當前環境與降級邏輯不崩潰() {
+        // 驗證無論系統裝了什麼工具，呼叫探測函式皆能安全執行且狀態一致
+        let _ = 自動探測並降級環境();
+        let (w, p) = 環境狀態();
+        let env = 當前環境();
+        assert_eq!(env.有容器(), p);
+        if w && p {
+            assert!(env.名稱().contains("WSL"));
+        }
+    }
+
 }

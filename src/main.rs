@@ -222,9 +222,13 @@ fn 工具痕跡數(上下文: &[Message<'static>]) -> usize {
 // ================= 進入點 =================
 
 fn main() -> 結局<()> {
-    // 舊版的 openrouter／ollama／lmstudio 設定要先搬進 providers，
-    // 否則升級後第一次啟動會找不到後端。
+    // 舊版的 openrouter／ollama／lmstudio 設定要先搬進 providers，否則升級後第一次啟動會找不到後端。
     adapter::遷移舊後端();
+    let 環境降級提示 = adapter::自動探測並降級環境();
+if let Some(ref 提示) = 環境降級提示 {
+    // CLI 模式或終端機啟動時直接印出提示
+    eprintln!("{}", 提示);
+}
 
     // 預設啟動圖形介面；加 --cli 回到原本的命令列模式。
     // eframe::run_native 會接管主執行緒，所以 main 必須是同步函式，
@@ -233,8 +237,19 @@ fn main() -> 結局<()> {
         return gui::啟動();
     }
     let 執行器 = tokio::runtime::Runtime::new()?;
-    執行器.block_on(命令列模式())
-    
+    let _ =執行器.block_on(命令列模式());
+    adapter::遷移舊後端();
+
+    let 結果 = if !std::env::args().any(|a| a == "--cli") {
+        gui::啟動()
+    } else {
+        let 執行器 = tokio::runtime::Runtime::new()?;
+        執行器.block_on(命令列模式())
+    };
+
+    // 無論是關閉 GUI 視窗還是 CLI 輸入「跑路」，結束前一律自動關閉本機引擎並釋放顯存
+    adapter::關閉本機引擎();
+    結果
 }
 
 /// 命令列對話迴圈

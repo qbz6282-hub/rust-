@@ -605,6 +605,9 @@ fn 啟動背景工作(指令收: Receiver<指令>, 回報送: Sender<回報>, �
                 .unwrap_or_else(|| (vec![會話::新("預設會話")], 0));
             let 已恢復 = !會話集.is_empty() && 會話集.iter().any(|s| !s.訊息.is_empty() || !s.談資.is_empty());
             let mut 系統提示詞 = String::new();
+            if let Err(e) = rt.block_on(adapter::確保本機引擎執行中(&*適配器)) {
+                推送(&回報送, &上下文, 回報::一行(format!("[警告] {}", e)));
+            }
 
             // 啟動時的能力探測也是異步，但在這裡用 block_on 完全沒問題，因為這條執行緒本來就專門負責等待，不是畫圖的主執行緒。
             rt.block_on(adapter::預備工具能力(&用戶, &mut *適配器));
@@ -781,6 +784,10 @@ async fn 處理指令(
 
         指令::切換後端(種類) => match adapter::建立適配器(種類) {
             Ok(新適配器) => {
+                
+                if let Err(e) = adapter::確保本機引擎執行中(&*新適配器).await {
+                    推送(回報送, ctx, 回報::一行(format!("[警告] {}", e)));
+                        }
                 *適配器 = 新適配器;
                 adapter::預備工具能力(用戶, &mut **適配器).await;
                 會話集[*目前].訊息.clear();
@@ -984,6 +991,12 @@ impl GuiApp {
         let (指令送, 指令收) = mpsc::channel();
         let (回報送, 回報收) = mpsc::channel();
         啟動背景工作(指令收, 回報送, cc.egui_ctx.clone());
+        let (用wsl, 用podman) = adapter::環境狀態();
+        let 環境摘要 = format!(
+            "[系統] 執行環境：{} + {}",
+            if 用wsl { "WSL" } else { "Windows" },
+            if 用podman { "Podman 沙箱" } else { "本機（無沙箱）" }
+        );
 
         Self {
             輸入框: String::new(),
@@ -994,7 +1007,7 @@ impl GuiApp {
             訊息樣式: std::collections::BTreeMap::new(),
             選取訊息: None,
             樣式列位置: None,
-            聊天記錄: vec![format!("[系統] 中文字型：{}", 字型)],
+            聊天記錄: vec![format!("[系統] 中文字型：{}\n", 字型), 環境摘要],
             狀態列: "正在初始化…".into(),
             忙碌: false,
             注音組字中: false,
@@ -1039,7 +1052,7 @@ impl GuiApp {
         self.待送圖片.clear();
         self.附件訊息.clear();
         if 圖片.is_empty() {
-            self.聊天記錄.push(format!("你：{}", 文字));
+            self.聊天記錄.push(format!("爾曰：{}", 文字));
         } else {
             self.聊天記錄
                 .push(format!("你：{}（附圖 {} 張）", 文字, 圖片.len()));

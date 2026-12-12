@@ -295,6 +295,34 @@ podman build -t quanji-sandbox:latest -f sandbox.Dockerfile .
 
 代價是映像大不少（Rust 基底約 700 MB，再加 Python 約 150 MB），第一次拉取會久一點；好處是工具鏈齊全，不會再因為「這條指令剛好需要另一個語言」而失敗。
 
+## Arduino
+
+完整版（`-full.zip`）的 `tools\` 底下附了 `arduino-cli.exe`，模型可以直接編譯與燒錄 Arduino。
+
+```bash
+arduino-cli board list                                  # 找埠號與 FQBN
+arduino-cli compile --fqbn arduino:avr:uno Blink        # 編譯
+arduino-cli upload -p COM3 --fqbn arduino:avr:uno Blink # 燒錄
+```
+
+`tools\` 會被自動加進 `PATH`，模型不必寫完整路徑。
+
+### 核心不用另外裝
+
+`arduino-cli` 預設讀 `%LOCALAPPDATA%\Arduino15`，跟 Arduino IDE 是同一個位置。所以只要電腦裝過 Arduino IDE（2.x），AVR 核心就已經在了：
+
+```bash
+arduino-cli core list
+# ID          Installed Latest Name
+# arduino:avr 1.8.8     1.8.8  Arduino AVR Boards
+```
+
+沒裝過 IDE 的機器才需要 `arduino-cli core install arduino:avr`（約 245 MB）。
+
+> **燒錄只能用「Windows 無容器」模式。** `upload` 要透過 COM 埠跟板子講話，容器裡得靠 usbipd-win 做 USB 直通，拔插一次就要重綁，不實用。編譯可以在任何模式，燒錄請切到 Git Bash 模式。
+>
+> ESP32 這類非 AVR 的板子要先 `arduino-cli core install esp32:esp32`，那包約 2.5 GB，沒有預裝。
+
 ## 外觀
 
 工具列的「外觀」可調背景、面板、文字、強調色與陰影，內建深夜／終端／紙張／藍灰四套預設，設定會寫回 `config.json` 的 `appearance` 節點。
