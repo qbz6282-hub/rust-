@@ -225,21 +225,14 @@ fn main() -> 結局<()> {
     // 舊版的 openrouter／ollama／lmstudio 設定要先搬進 providers，否則升級後第一次啟動會找不到後端。
     adapter::遷移舊後端();
     let 環境降級提示 = adapter::自動探測並降級環境();
-if let Some(ref 提示) = 環境降級提示 {
-    // CLI 模式或終端機啟動時直接印出提示
-    eprintln!("{}", 提示);
-}
+    if let Some(ref 提示) = 環境降級提示 {
+        // CLI 模式或終端機啟動時直接印出提示
+        eprintln!("{}", 提示);
+    }
 
     // 預設啟動圖形介面；加 --cli 回到原本的命令列模式。
     // eframe::run_native 會接管主執行緒，所以 main 必須是同步函式，
     // async 的運行時交給 GUI 的背景工作執行緒（見 gui.rs）或 CLI 自建。
-    if !std::env::args().any(|a| a == "--cli") {
-        return gui::啟動();
-    }
-    let 執行器 = tokio::runtime::Runtime::new()?;
-    let _ =執行器.block_on(命令列模式());
-    adapter::遷移舊後端();
-
     let 結果 = if !std::env::args().any(|a| a == "--cli") {
         gui::啟動()
     } else {
